@@ -65,6 +65,7 @@ if /i "%MODE%"=="dir" (
     --windowed ^
     --name "pi-Manager" ^
     --icon pi_manager.ico ^
+    --collect-data customtkinter ^
     --exclude-module tkinter.test ^
     --exclude-module unittest ^
     --exclude-module pydoc ^
@@ -88,6 +89,7 @@ if /i "%MODE%"=="dir" (
     --windowed ^
     --name "pi-Manager" ^
     --icon pi_manager.ico ^
+    --collect-data customtkinter ^
     --exclude-module tkinter.test ^
     --exclude-module unittest ^
     --exclude-module pydoc ^

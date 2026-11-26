@@ -48,6 +48,7 @@ echo [4/5] Build...
   --onefile ^
   --windowed ^
   --name "pi-Manager" ^
+  --collect-data customtkinter ^
   --add-data "api_manager.py;." ^
   --add-data "extension_manager.py;." ^
   --add-data "pi_paths.py;." ^
