@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import threading
+import time
 import tkinter as tk
 from typing import TYPE_CHECKING
 
@@ -16,18 +17,44 @@ import customtkinter as ctk
 
 from api_manager import API_TYPES, get_device_info
 from ui_theme import (
+    ActionCard,
     C,
     Card,
     DataTable,
+    EmptyState,
+    PageHeader,
+    SectionHeader,
+    StatCard,
+    metric_strip,
     SoftButton,
     SoftEntry,
     SoftSelect,
     confirm_dialog,
     font,
+    glyph,
+    icon_font,
+    post_ui,
+    TP_BODY,
+    TP_CAPTION,
+    TP_MICRO,
+    TP_SECTION,
 )
 
 if TYPE_CHECKING:
     from main import PiManagerApp
+
+_HEADER_ICONS = {
+    "首页": "home",
+    "API": "api",
+    "聊天": "context",
+    "用量": "stats",
+    "依赖": "packages",
+    "设备": "device",
+    "子代理": "subagent",
+    "设置": "settings",
+    "模型": "api",
+    "扩展": "packages",
+}
 
 
 def mask_key(key: str) -> str:
@@ -40,81 +67,27 @@ def mask_key(key: str) -> str:
 
 
 def header(parent, title: str, subtitle: str, actions=None):
-    """Modern page header using native tk widgets for speed."""
-    wrap = tk.Frame(parent, bg=C["bg"], highlightthickness=0, bd=0)
-    wrap.pack(fill="x", pady=(0, 20))
-    wrap.buttons = {}
-
-    top = tk.Frame(wrap, bg=C["bg"], highlightthickness=0, bd=0)
-    top.pack(fill="x")
-
-    left = tk.Frame(top, bg=C["bg"], highlightthickness=0, bd=0)
-    left.pack(side="left", fill="x")
-
-    tk.Label(
-        left,
-        text=title,
-        font=font(26, bold=True),
-        fg=C["text"],
-        bg=C["bg"],
-        anchor="w",
-        justify="left",
-        highlightthickness=0,
-        bd=0,
-    ).pack(anchor="w")
-
-    if subtitle:
-        tk.Label(
-            left,
-            text=subtitle,
-            font=font(13),
-            fg=C["muted"],
-            bg=C["bg"],
-            anchor="w",
-            justify="left",
-            highlightthickness=0,
-            bd=0,
-        ).pack(anchor="w", pady=(6, 0))
-
-    if actions:
-        right = tk.Frame(top, bg=C["bg"], highlightthickness=0, bd=0)
-        right.pack(side="right")
-
-        row1 = tk.Frame(right, bg=C["bg"], highlightthickness=0, bd=0)
-        row1.pack(anchor="e", pady=(6, 0))
-        row2 = None
-        if len(actions) > 4:
-            row2 = tk.Frame(right, bg=C["bg"], highlightthickness=0, bd=0)
-            row2.pack(anchor="e", pady=(2, 0))
-
-        for i, item in enumerate(actions):
-            if len(item) == 4:
-                text, cmd, kind, name = item
-            else:
-                text, cmd, kind = item
-                name = None
-            target = row2 if row2 and i >= 4 else row1
-            btn = SoftButton(target, text, cmd, kind=kind, compact=True)
-            btn.pack(side="left", padx=(6, 0))
-            if name:
-                wrap.buttons[name] = btn
-
-    return wrap
+    """Uniform page header (icon + title + subtitle + action buttons)."""
+    icon_name = ""
+    for key, value in _HEADER_ICONS.items():
+        if key in (title or ""):
+            icon_name = value
+            break
+    hdr = PageHeader(
+        parent,
+        title=title,
+        subtitle=subtitle,
+        icon=icon_name,
+        actions=actions,
+    )
+    hdr.pack(fill="x", pady=(2, 18))
+    return hdr
 
 
-def group(parent, title: str) -> Card:
-    """Section card with title header."""
+def group(parent, title: str, hint: str = "", icon: str = "") -> Card:
+    """Section card with a title header."""
     card = Card(parent, pad=18)
-    head = ctk.CTkFrame(card.inner, fg_color="transparent")
-    head.pack(fill="x", pady=(0, 16))
-
-    ctk.CTkLabel(
-        head,
-        text=title,
-        font=ctk.CTkFont(size=15, weight="bold"),
-        text_color=C["text"],
-    ).pack(side="left")
-
+    SectionHeader(card.inner, title, hint=hint, icon=icon).pack(fill="x", pady=(0, 14))
     return card
 
 
@@ -154,43 +127,35 @@ def build_api_page(app: "PiManagerApp", page: ctk.CTkFrame) -> None:
 
     # Table header
     th = ctk.CTkFrame(card.body, fg_color="transparent")
-    th.pack(fill="x", padx=20, pady=(20, 10))
-
-    ctk.CTkLabel(
-        th,
-        text="提供商列表",
-        font=ctk.CTkFont(size=15, weight="bold"),
-        text_color=C["text"],
-    ).pack(side="left")
-
-    ctk.CTkLabel(
-        th,
-        text="双击打开 · 右键管理 / 删除",
-        font=ctk.CTkFont(size=11),
-        text_color=C["faint"],
-    ).pack(side="right")
+    th.pack(fill="x", padx=20, pady=(18, 10))
+    SectionHeader(
+        th, "提供商列表",
+        hint="双击打开 · 右键管理 / 删除",
+        icon="router",
+    ).pack(fill="x")
 
     # Provider table
     app.provider_table = DataTable(
         card.body,
         columns=["提供商", "API 类型", "模型数", "API Key", "Base URL", "默认"],
-        col_weights=[3, 3, 1, 3, 4, 1],
-        min_widths=[110, 120, 64, 120, 140, 56],
+        col_weights=[3, 2, 1, 3, 6, 1],
+        min_widths=[120, 110, 72, 120, 200, 56],
         on_select=app._on_provider_select,
         on_context_menu=app._provider_context_menu,
         multi_select=False,
-        row_h=52,
+        row_h=50,
     )
     app.provider_table.pack(fill="both", expand=True, padx=2, pady=(0, 2))
 
     # Build rows
+    short_api = {
+        "openai-completions": "Completions",
+        "openai-responses": "Responses",
+    }
     rows = []
     for p in app.api.list_providers():
-        api_label = p.get("api") or "openai-completions"
-        for v, lab in API_TYPES:
-            if v == api_label:
-                api_label = lab
-                break
+        api_key = p.get("api") or "openai-completions"
+        api_label = short_api.get(api_key, api_key)
         is_def = "✓" if p["name"] == dp else ""
         rows.append(
             {
@@ -353,8 +318,8 @@ def build_context_page(app: "PiManagerApp", page: ctk.CTkFrame) -> None:
     app.session_table = DataTable(
         left.body,
         columns=["时间", "工作区", "预览", "消息", "模型", "别名", "大小"],
-        col_weights=[2, 3, 4, 1, 2, 2, 1],
-        min_widths=[100, 130, 120, 56, 100, 80, 64],
+        col_weights=[2, 3, 4, 1, 3, 1, 1],
+        min_widths=[110, 140, 150, 70, 160, 80, 80],
         on_select=app._on_session_select,
         on_context_menu=app._session_context_menu,
         multi_select=True,
@@ -787,7 +752,7 @@ def _build_ops_tools(app, parent):
                 results.append(("tkinter", "可用", True))
             except Exception:
                 results.append(("tkinter", "不可用", False))
-            app.after(0, lambda: _render_diag(results))
+            post_ui(lambda: _render_diag(results))
 
         def _render_diag(results):
             for w in list(diag_box.winfo_children()):
@@ -828,7 +793,7 @@ def _build_ops_tools(app, parent):
                     latest = _j.loads(r.read().decode("utf-8")).get("version", "")
             except Exception:
                 latest = "获取失败"
-            app.after(0, lambda: _show(cur, latest))
+            post_ui(lambda: _show(cur, latest))
 
         def _show(cur, latest):
             try:
@@ -1032,7 +997,7 @@ def build_device_page(app: "PiManagerApp", page: ctk.CTkFrame) -> None:
             })
 
         # Schedule UI update on main thread
-        app.after(0, lambda rows=rows: _render(rows))
+        post_ui(lambda rows=rows: _render(rows))
 
     def _render(rows):
         """Render the table on the main thread."""
@@ -1154,8 +1119,8 @@ def build_stats_page(app: "PiManagerApp", parent: ctk.CTkFrame):
     recent_table = DataTable(
         recent_card.inner,
         columns=["⭐", "标题", "工作区", "模型", "请求数", "日期"],
-        col_weights=[1, 4, 4, 3, 1, 2],
-        min_widths=[36, 100, 120, 80, 56, 80],
+        col_weights=[1, 5, 4, 3, 1, 2],
+        min_widths=[36, 120, 140, 180, 64, 90],
         row_h=40,
     )
     recent_table.pack(fill="both", expand=True)
@@ -1224,7 +1189,7 @@ def build_stats_page(app: "PiManagerApp", parent: ctk.CTkFrame):
                 data = sm.collect()
             except Exception:
                 data = None
-            app.after(0, lambda d=data: _render_data(d))
+            post_ui(lambda d=data: _render_data(d))
         def _render_data(data):
             if data is None:
                 try:
@@ -1382,143 +1347,135 @@ def build_stats_page(app: "PiManagerApp", parent: ctk.CTkFrame):
 
 
 def build_home_page(app: "PiManagerApp", parent: ctk.CTkFrame):
-    """🏠 Home dashboard with quick overview and actions."""
-    import webbrowser
-
-    header(parent, "pi Manager", "一站式管理配置、会话与用量")
+    """概览首页：KPI + 快速操作 + 系统状态。"""
+    header(
+        parent,
+        "概览",
+        "配置、会话与用量的总览",
+        actions=[
+            ("刷新", lambda: app.show_tab("home", force=True), "ghost", "refresh_home"),
+        ],
+    )
 
     body = ctk.CTkFrame(parent, fg_color="transparent")
     body.pack(fill="both", expand=True)
 
-    # ── Quick stats row — refined cards ──
     qs = app.stats.get_quick_stats()
-    stats_frame = ctk.CTkFrame(body, fg_color="transparent")
-    stats_frame.pack(fill="x", pady=(0, 24))
-    stats_frame.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="hs")
 
-    stat_items = [
-        ("提供商", qs["provider_count"], C["accent"]),
-        ("模型", qs["model_count"], C["ok"]),
-        ("总会话", qs["total_sessions"], C["warn"]),
-        ("最近7天", qs["recent_sessions"], C["accent"]),
-    ]
-    for i, (label, val, color) in enumerate(stat_items):
-        box = ctk.CTkFrame(
-            stats_frame, fg_color=C["card"], corner_radius=12,
-            border_width=1, border_color=C["line"]
-        )
-        box.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 10, 0 if i == 3 else 10))
+    # ── KPI row ──
+    row, _cards = metric_strip(
+        body,
+        [
+            ("提供商", qs["provider_count"], "已配置的 API 渠道", "router", "accent"),
+            ("模型", qs["model_count"], "全部提供商合计", "sparkle", "ok"),
+            ("总会话", qs["total_sessions"], "本机历史会话", "context", "warn"),
+            ("最近 7 天", qs["recent_sessions"], "近一周活跃会话", "clock", "info"),
+        ],
+    )
+    row.pack(fill="x", pady=(0, 22))
 
-        ctk.CTkLabel(
-            box, text=label, font=font(11, bold=True),
-            text_color=C["muted"]
-        ).pack(pady=(20, 4))
-
-        ctk.CTkLabel(
-            box, text=str(val), font=font(40, bold=True), text_color=color,
-        ).pack(pady=(0, 6))
-
-        # Bottom accent line — thicker
-        ctk.CTkFrame(
-            box, fg_color=color, height=3, corner_radius=2
-        ).pack(fill="x", padx=20, pady=(0, 20))
-
-    # ── Section: Quick Actions ──
-    ctk.CTkLabel(
-        body, text="快速操作", font=font(14, bold=True), text_color=C["text"],
-    ).pack(anchor="w", pady=(0, 16))
+    # ── Quick actions ──
+    SectionHeader(body, "快速操作", hint="常用入口", icon="bolt").pack(
+        fill="x", pady=(0, 12)
+    )
 
     act_grid = ctk.CTkFrame(body, fg_color="transparent")
     act_grid.pack(fill="x")
-    act_grid.grid_columnconfigure((0, 1, 2), weight=1, uniform="ha")
+    for c in range(3):
+        act_grid.grid_columnconfigure(c, weight=1, uniform="home_act")
 
     actions = [
-        ("API 管理", "管理提供商与模型", lambda: app.show_tab("api")),
-        ("聊天上下文", "浏览与预览会话", lambda: app.show_tab("context")),
-        ("用量统计", "查看请求与Token消耗", lambda: app.show_tab("stats")),
-        ("依赖包", "管理pi扩展", lambda: app.show_tab("packages")),
-        ("设备信息", "查看系统与pi配置", lambda: app.show_tab("device")),
-        ("备份配置", "保存与恢复配置", app._backup_config),
+        ("API 管理", "管理提供商、模型与密钥", "api", lambda: app.show_tab("api"), "accent"),
+        ("聊天上下文", "浏览、预览与导出会话", "context", lambda: app.show_tab("context"), "info"),
+        ("用量统计", "查看请求量与 Token 消耗", "stats", lambda: app.show_tab("stats"), "ok"),
+        ("依赖包", "管理 pi 扩展包", "packages", lambda: app.show_tab("packages"), "warn"),
+        ("设备信息", "系统、路径与运行环境", "device", lambda: app.show_tab("device"), "neutral"),
+        ("备份配置", "一键备份 / 恢复配置", "shield", app._backup_config, "accent"),
+    ]
+    for i, (title, desc, icon_name, cmd, tone) in enumerate(actions):
+        card = ActionCard(act_grid, title, desc, icon=icon_name, command=cmd, tone=tone)
+        card.grid(
+            row=i // 3, column=i % 3, sticky="nsew",
+            padx=(0 if i % 3 == 0 else 10, 0), pady=(0, 10),
+        )
+
+    # ── System status ──
+    SectionHeader(body, "系统状态", hint="当前生效的配置", icon="gauge").pack(
+        fill="x", pady=(12, 12)
+    )
+
+    status = Card(body, pad=0)
+    status.pack(fill="x")
+
+    defaults = {}
+    try:
+        defaults = app.settings.get_defaults()
+    except Exception:
+        defaults = {}
+
+    def _resolve(name: str, fallback: str = "—"):
+        try:
+            return app._resolve_default_model_for_provider(name, "") or fallback
+        except Exception:
+            return fallback
+
+    provider = defaults.get("defaultProvider") or "未设置"
+    model = defaults.get("defaultModel") or "未设置"
+    try:
+        terminal = app._get_preferred_terminal() or "自动"
+    except Exception:
+        terminal = "自动"
+    try:
+        agent_dir = app.paths.agent_dir
+    except Exception:
+        agent_dir = "—"
+
+    rows = [
+        ("默认提供商", str(provider), "router"),
+        ("默认模型", str(model), "sparkle"),
+        ("终端", str(terminal), "terminal"),
+        ("配置目录", str(agent_dir), "folder"),
     ]
 
-    for i, (title, desc, cmd) in enumerate(actions):
-        row = i // 3
-        col = i % 3
-        card = ctk.CTkFrame(
-            act_grid,
-            fg_color=C["card"],
-            corner_radius=14,
-            border_width=1,
-            border_color=C["line"],
-            cursor="hand2",
-        )
-        card.grid(row=row, column=col, sticky="nsew", padx=4, pady=4)
+    grid = ctk.CTkFrame(status.body, fg_color="transparent")
+    grid.pack(fill="x", padx=20, pady=16)
+    for c in range(2):
+        grid.grid_columnconfigure(c, weight=1, uniform="home_status")
 
-        inner = ctk.CTkFrame(card, fg_color="transparent")
-        inner.pack(fill="both", expand=True, padx=18, pady=16)
+    for i, (label, value, icon_name) in enumerate(rows):
+        cell = ctk.CTkFrame(grid, fg_color="transparent")
+        cell.grid(row=i // 2, column=i % 2, sticky="ew",
+                  padx=(0, 24) if i % 2 == 0 else (0, 0), pady=7)
 
-        ctk.CTkLabel(
-            inner, text=title, font=font(14, bold=True), text_color=C["text"],
-        ).pack(anchor="w")
-        ctk.CTkLabel(
-            inner, text=desc, font=font(11), text_color=C["muted"],
-        ).pack(anchor="w", pady=(4, 0))
-
-        # Hover — accent border + subtle lift
-        def _on_enter(e, c=card):
-            try:
-                c.configure(fg_color=C["bg_subtle"], border_color=C["accent"])
-            except Exception:
-                pass
-        def _on_leave(e, c=card):
-            try:
-                c.configure(fg_color=C["card"], border_color=C["line"])
-            except Exception:
-                pass
-        card.bind("<Enter>", _on_enter)
-        card.bind("<Leave>", _on_leave)
-        inner.bind("<Enter>", _on_enter)
-        inner.bind("<Leave>", _on_leave)
-        for w in inner.winfo_children():
-            try:
-                w.bind("<Enter>", _on_enter)
-                w.bind("<Leave>", _on_leave)
-                w.bind("<Button-1>", lambda e, c=cmd: c())
-            except Exception:
-                pass
-        card.bind("<Button-1>", lambda e, c=cmd: c())
-        inner.bind("<Button-1>", lambda e, c=cmd: c())
+        tk.Label(
+            cell, text=glyph(icon_name), font=icon_font(12), fg=C["faint"],
+            bg=C["card"], highlightthickness=0, bd=0,
+        ).pack(side="left", padx=(0, 8))
+        tk.Label(
+            cell, text=label, font=font(11), fg=C["muted"], bg=C["card"],
+            anchor="w", highlightthickness=0, bd=0, width=10,
+        ).pack(side="left")
+        tk.Label(
+            cell, text=value, font=font(12), fg=C["text2"], bg=C["card"],
+            anchor="w", highlightthickness=0, bd=0,
+        ).pack(side="left", fill="x", expand=True)
 
     # ── Footer ──
-    ctk.CTkFrame(body, fg_color=C["line"], height=1).pack(fill="x", pady=(24, 0))
     footer = ctk.CTkFrame(body, fg_color="transparent")
-    footer.pack(fill="x", pady=(12, 8))
+    footer.pack(fill="x", pady=(16, 6))
     try:
-        import platform
-        py_ver = platform.python_version()
-        os_name = platform.system()
-        ctk.CTkLabel(
-            footer,
-            text=f"Python {py_ver}  ·  {os_name}  ·  pi Manager",
-            font=font(10),
-            text_color=C["faint"],
-        ).pack(side="left")
+        import platform as _platform
 
-
-
+        meta = (
+            f"Python {_platform.python_version()}  ·  {_platform.system()}  ·  "
+            f"pi Manager v1.1.0"
+        )
     except Exception:
+        meta = "pi Manager v1.1.0"
+    ctk.CTkLabel(
+        footer, text=meta, font=ctk.CTkFont(size=TP_MICRO), text_color=C["faint"],
+    ).pack(side="left")
 
-        pass
-
-
-
-
-
-# ──────────────────────────────────────────────
-
-# ──────────────────────────────────────────────
-#  Subagent Page — 主代理 / 子代理模型配置
-# ──────────────────────────────────────────────
 
 def _rewrite_agent_frontmatter(text: str, new_model: str):
     """重写单份 markdown 的 frontmatter model 字段；无 frontmatter 返回 None。"""

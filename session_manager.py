@@ -8,8 +8,9 @@ import json
 import os
 import shlex
 import shutil
+import uuid
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from pi_paths import PiPaths, discover_pi_paths
 
@@ -22,17 +23,59 @@ def _human_size(n: int) -> str:
     return f"{n / (1024 * 1024):.1f} MB"
 
 
+def _parse_ts(ts: Any) -> Optional[datetime]:
+    """Parse a pi timestamp: ISO-8601 (``Z`` / offset / naive) or epoch s/ms.
+
+    pi writes ``2026-07-29T11:53:20.575Z``; older/other builds may write epoch
+    seconds or milliseconds. Numbers are normalised to local time, ISO strings
+    keep their own zone (a naive string is treated as local time).
+    """
+    if ts is None or ts == "":
+        return None
+    if isinstance(ts, (int, float)) or (
+        isinstance(ts, str) and ts.strip().replace(".", "", 1).isdigit()
+    ):
+        try:
+            num = float(ts)
+        except (TypeError, ValueError):
+            return None
+        if num <= 0:
+            return None
+        if num > 1e11:  # milliseconds (1e11 s would be year 5138)
+            num /= 1000.0
+        try:
+            return datetime.fromtimestamp(num)
+        except (OverflowError, OSError, ValueError):
+            return None
+    text = str(ts).strip()
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        # tolerate "2026-07-29 11:53:20" and similar non-ISO variants
+        for value, fmt in (
+            (text[:19], "%Y-%m-%d %H:%M:%S"),
+            (text[:19], "%Y-%m-%dT%H:%M:%S"),
+            (text[:10], "%Y-%m-%d"),
+        ):
+            try:
+                return datetime.strptime(value, fmt)
+            except ValueError:
+                continue
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone().replace(tzinfo=None)
+    return dt
+
+
 def _fmt_ts(ts: str) -> str:
     if not ts:
         return "—"
-    try:
-        # 2026-07-29T11:53:20.575Z
-        if ts.endswith("Z"):
-            ts = ts[:-1] + "+00:00"
-        dt = datetime.fromisoformat(ts)
-        return dt.strftime("%Y-%m-%d %H:%M")
-    except Exception:
-        return ts[:16].replace("T", " ")
+    dt = _parse_ts(ts)
+    if dt is None:
+        return str(ts)[:16].replace("T", " ")
+    return dt.strftime("%Y-%m-%d %H:%M")
 
 
 def _cwd_from_folder(folder_name: str) -> str:
@@ -126,23 +169,23 @@ class ChatSessionManager:
         self.sessions_dir = os.path.join(self.paths.agent_dir, "sessions")
         self._cache: Optional[List[Dict[str, Any]]] = None
         self._cache_mtime = 0.0
+        # path -> (mtime, size, header info); keeps repeat scans cheap
+        self._file_cache: Dict[str, Tuple[float, int, Dict[str, Any]]] = {}
 
     def list_sessions(self, limit: int = 300, force: bool = False) -> List[Dict[str, Any]]:
-        # Use mtime-based cache to avoid re-scanning on every tab switch
         root = self.sessions_dir
-        if not force and self._cache is not None:
-            try:
-                root_mtime = os.path.getmtime(root) if os.path.isdir(root) else 0
-                if root_mtime == self._cache_mtime:
-                    return self._cache[:limit]
-            except Exception:
-                pass
-
         items: List[Dict[str, Any]] = []
-        root = self.sessions_dir
         if not os.path.isdir(root):
+            self._cache = items
+            self._cache_mtime = 0.0
             return items
 
+        # os.walk is cheap; parsing each jsonl header is not, so header results
+        # are cached per file by (mtime, size). A directory mtime alone is not a
+        # valid cache key: appending to an existing session never touches the
+        # folder, which used to serve stale rows until restart.
+        previous = self._file_cache
+        fresh: Dict[str, Tuple[float, int, Dict[str, Any]]] = {}
         for dirpath, _dirnames, filenames in os.walk(root):
             for fn in filenames:
                 if not fn.endswith(".jsonl"):
@@ -150,9 +193,19 @@ class ChatSessionManager:
                 path = os.path.join(dirpath, fn)
                 try:
                     st = os.stat(path)
-                except Exception:
+                except OSError:
                     continue
-                meta = self._scan_header(path)
+                cached = previous.get(path)
+                if (
+                    not force
+                    and cached is not None
+                    and cached[0] == st.st_mtime
+                    and cached[1] == st.st_size
+                ):
+                    meta = dict(cached[2])
+                else:
+                    meta = self._scan_header(path)
+                fresh[path] = (st.st_mtime, st.st_size, meta)
                 folder = os.path.basename(dirpath)
                 cwd = meta.get("cwd") or _cwd_from_folder(folder)
                 items.append(
@@ -181,13 +234,14 @@ class ChatSessionManager:
                     }
                 )
 
+        self._file_cache = fresh
         items.sort(key=lambda x: x.get("mtime") or 0, reverse=True)
         self._cache = items
         try:
-            self._cache_mtime = os.path.getmtime(root) if os.path.isdir(root) else 0
-        except Exception:
-            self._cache_mtime = 0
-        return items[:limit]
+            self._cache_mtime = os.path.getmtime(root)
+        except OSError:
+            self._cache_mtime = 0.0
+        return items[:limit] if limit and limit > 0 else items
 
     def _short_cwd(self, cwd: str) -> str:
         home = os.path.expanduser("~")
@@ -236,6 +290,8 @@ class ChatSessionManager:
                         obj = json.loads(line)
                     except Exception:
                         continue
+                    if not isinstance(obj, dict):
+                        continue
                     t = obj.get("type")
                     if t == "session":
                         info["id"] = str(obj.get("id") or "")
@@ -251,7 +307,9 @@ class ChatSessionManager:
                         last_model = str(obj.get("modelId") or obj.get("model") or last_model)
                     elif t == "message":
                         msg_count += 1
-                        m = obj.get("message") or {}
+                        m = obj.get("message")
+                        if not isinstance(m, dict):
+                            m = {}
                         role = m.get("role")
                         if role == "user":
                             user_count += 1
@@ -298,9 +356,13 @@ class ChatSessionManager:
                         obj = json.loads(line)
                     except Exception:
                         continue
+                    if not isinstance(obj, dict):
+                        continue
                     if obj.get("type") != "message":
                         continue
-                    m = obj.get("message") or {}
+                    m = obj.get("message")
+                    if not isinstance(m, dict):
+                        m = {}
                     role = m.get("role") or ""
                     if role not in ("user", "assistant", "toolResult"):
                         continue
@@ -326,42 +388,58 @@ class ChatSessionManager:
             out = out[-limit:]
         return out
 
+    def _trash_dir(self) -> str:
+        """~/.pi/agent/trash/<stamp>/ — deleted sessions leave the sessions tree."""
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = os.path.join(self.paths.agent_dir, "trash", stamp)
+        os.makedirs(path, exist_ok=True)
+        return path
+
     def delete_session(self, path: str) -> bool:
+        """Move a session to the trash folder, then drop its now-empty parent.
+
+        The old code copied the file to ``<path>.bak`` next to the original: the
+        private chat log stayed in ``sessions/`` (privacy leak) and the parent
+        folder could never be removed. Moving it keeps a recoverable copy
+        outside the sessions tree.
+        """
         if not path or not os.path.isfile(path):
             return False
-        # backup then delete
         try:
-            bak = path + ".bak"
+            dest_dir = self._trash_dir()
+            dest = os.path.join(dest_dir, os.path.basename(path))
+            if os.path.exists(dest):
+                stem, ext = os.path.splitext(os.path.basename(path))
+                dest = os.path.join(dest_dir, f"{stem}-{uuid.uuid4().hex[:6]}{ext}")
             try:
-                shutil.copy2(path, bak)
-            except Exception:
-                pass
-            os.remove(path)
-            # remove empty parent folder
+                shutil.move(path, dest)
+            except (OSError, shutil.Error):
+                return False  # keep the original file untouched
+            self._file_cache.pop(path, None)
             parent = os.path.dirname(path)
             try:
                 if parent and os.path.isdir(parent) and not os.listdir(parent):
                     os.rmdir(parent)
-            except Exception:
+            except OSError:
                 pass
             self._cache = None  # invalidate cache after deletion
             return True
-        except Exception:
+        except OSError:
             return False
 
     def delete_sessions(self, paths: List[str]) -> int:
         n = 0
-        for p in paths:
+        for p in list(paths or []):
             if self.delete_session(p):
                 n += 1
         return n
 
     def export_session(self, path: str, out_dir: Optional[str] = None) -> str:
-        """Export a single session file to a portable .jsonl (or .zip if compressed).
+        """Export a single session file to a portable .jsonl.
 
         Returns the output path, or raises on failure."""
-        import datetime
         from platform_util import desktop_dir
+
         if not path or not os.path.isfile(path):
             raise FileNotFoundError("会话文件不存在")
         out_dir = out_dir or os.path.join(desktop_dir(), "pi-sessions-export")
@@ -369,35 +447,89 @@ class ChatSessionManager:
         base = os.path.splitext(os.path.basename(path))[0]
         # keep the original timestamp prefix so import can restore order
         out_path = os.path.join(out_dir, base + ".jsonl")
-        shutil.copy2(path, out_path)
+        tmp = out_path + ".tmp"
+        try:
+            shutil.copy2(path, tmp)
+            os.replace(tmp, out_path)  # atomic: never leaves a half-written export
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
         return out_path
+
+    def _session_folder_name(self, cwd: str) -> str:
+        """Encode a cwd the way pi names session folders: --C--Users-name--."""
+        text = str(cwd or "").strip()
+        if not text:
+            return ""
+        encoded = text.replace(":", "-").replace("\\", "-").replace("/", "-")
+        encoded = encoded.strip("-")
+        return f"--{encoded}--" if encoded else ""
+
+    def _cwd_from_session_file(self, path: str) -> str:
+        """Read the cwd from the first JSONL session record (empty if absent)."""
+        try:
+            with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+                for _i, line in enumerate(f):
+                    if _i > 20:
+                        break
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    if obj.get("type") == "session" and obj.get("cwd"):
+                        return str(obj.get("cwd"))
+        except OSError:
+            pass
+        return ""
 
     def import_session(self, src: str) -> str:
         """Import a session file (.jsonl / .json) back into the pi sessions dir.
 
         Returns the destination path, or raises on failure."""
-        import uuid
         if not src or not os.path.isfile(src):
             raise FileNotFoundError("导入文件不存在")
         name = os.path.basename(src)
         if not name.endswith(".jsonl"):
             name = name + ".jsonl"
-        # keep the workspace subfolder convention when the file came from one
-        dest_dir = self.sessions_dir
+        # pi keeps sessions in sessions/<encoded cwd>/ — restore that layout so
+        # the imported session shows up under its workspace instead of the root.
+        folder = self._session_folder_name(self._cwd_from_session_file(src))
+        dest_dir = os.path.join(self.sessions_dir, folder) if folder else self.sessions_dir
         os.makedirs(dest_dir, exist_ok=True)
         dest = os.path.join(dest_dir, name)
-        if os.path.abspath(src) == os.path.abspath(dest):
+        if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dest)):
             raise ValueError("该文件已在会话目录中")
         # avoid clobber: append a short suffix if a file with the same name exists
         if os.path.exists(dest):
             stem, ext = os.path.splitext(name)
             dest = os.path.join(dest_dir, f"{stem}-{uuid.uuid4().hex[:6]}{ext}")
-        shutil.copy2(src, dest)
+        tmp = dest + ".tmp"
+        try:
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dest)
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
         self._cache = None  # invalidate cache after import
+        self._file_cache.pop(dest, None)
         return dest
 
     def open_sessions_dir(self) -> None:
+        # imported lazily: platform_util must stay free of session_manager imports
+        from platform_util import open_folder
 
+        os.makedirs(self.sessions_dir, exist_ok=True)
         open_folder(self.sessions_dir)
 
     def open_path(self, path: str) -> None:

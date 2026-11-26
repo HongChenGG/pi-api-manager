@@ -26,84 +26,98 @@ ctk.set_default_color_theme("blue")
 # Color palettes
 COLORS = {
     "dark": {
-        # Main backgrounds — warm dark slate palette
-        "bg": "#0a0a0f",
-        "bg_elev": "#14141a",
-        "bg_subtle": "#1e1e28",
-        "sidebar": "#0c0c14",
-        "sidebar_hover": "#1a1a26",
-        "card": "#14141a",
-        "shadow": "#06060a",  # for simulated card shadow
+        # Main backgrounds — deep neutral with a cool cast
+        "bg": "#0b0d13",
+        "bg_elev": "#11141c",
+        "bg_subtle": "#171b25",
+        "sidebar": "#0a0c11",
+        "sidebar_hover": "#151922",
+        "card": "#11141c",
+        "shadow": "#05060a",
 
         # Borders
-        "line": "#1e1e28",
-        "line2": "#2e2e3a",
+        "line": "#1d2230",
+        "line2": "#2a3142",
 
         # Text
-        "text": "#f5f5f5",
-        "text2": "#c8c8d0",
-        "muted": "#90909e",
-        "faint": "#606070",
+        "text": "#f2f4f9",
+        "text2": "#c2c8d6",
+        "muted": "#8b93a6",
+        "faint": "#5d6577",
 
-        # Accent — vibrant indigo-blue
-        "accent": "#6366f1",
-        "accent_h": "#818cf8",
-        "accent_soft": "#1e1b4b",
-        "accent_text": "#eef2ff",
+        # Accent — indigo / violet duo
+        "accent": "#7c8cff",
+        "accent_h": "#9aa6ff",
+        "accent_soft": "#1a2036",
+        "accent_text": "#eef1ff",
+        "accent2": "#a78bfa",
 
         # Status
-        "ok": "#34d399",
-        "ok_bg": "#064e3b",
-        "danger": "#f87171",
-        "danger_bg": "#451a1a",
-        "warn": "#fbbf24",
-        "warn_bg": "#451a03",
+        "ok": "#3ddc97",
+        "ok_bg": "#0c2b21",
+        "danger": "#ff6b6b",
+        "danger_bg": "#2b1519",
+        "warn": "#ffb020",
+        "warn_bg": "#2b2110",
+        "info": "#4cc9f0",
+        "info_bg": "#0f2630",
 
         # Table
-        "row": "#14141a",
-        "row_alt": "#1a1a24",
-        "row_sel": "#1e1b4b",
-        "row_hover": "#1c1c28",
+        "row": "#11141c",
+        "row_alt": "#141822",
+        "row_sel": "#1b2238",
+        "row_hover": "#181d29",
+
+        # Misc
+        "chip": "#1b2030",
+        "scrim": "#070810",
     },
     "light": {
-        # Main backgrounds — clean warm light
-        "bg": "#f8f8fa",
+        # Main backgrounds — airy neutral
+        "bg": "#f5f6fa",
         "bg_elev": "#ffffff",
-        "bg_subtle": "#f0f0f4",
-        "sidebar": "#f2f2f6",
-        "sidebar_hover": "#e4e4ec",
+        "bg_subtle": "#eef0f6",
+        "sidebar": "#ffffff",
+        "sidebar_hover": "#f0f2f8",
         "card": "#ffffff",
-        "shadow": "#e0e0e8",
+        "shadow": "#dfe3ee",
 
         # Borders
-        "line": "#e4e4ec",
-        "line2": "#d0d0d8",
+        "line": "#e5e8f1",
+        "line2": "#d3d8e6",
 
         # Text
-        "text": "#0a0a14",
-        "text2": "#3a3a48",
-        "muted": "#707080",
-        "faint": "#a0a0b0",
+        "text": "#0d1017",
+        "text2": "#3a4152",
+        "muted": "#6b7286",
+        "faint": "#9ba2b4",
 
-        # Accent — vibrant indigo-blue
-        "accent": "#6366f1",
-        "accent_h": "#818cf8",
-        "accent_soft": "#e0e7ff",
-        "accent_text": "#312e81",
+        # Accent
+        "accent": "#5b6bff",
+        "accent_h": "#4756f0",
+        "accent_soft": "#e7eaff",
+        "accent_text": "#232b6b",
+        "accent2": "#8b5cf6",
 
         # Status
-        "ok": "#059669",
-        "ok_bg": "#d1fae5",
-        "danger": "#dc2626",
-        "danger_bg": "#fee2e2",
-        "warn": "#d97706",
-        "warn_bg": "#fef3c7",
+        "ok": "#0d9f6e",
+        "ok_bg": "#dbf7ec",
+        "danger": "#e0453f",
+        "danger_bg": "#fde7e6",
+        "warn": "#b5730a",
+        "warn_bg": "#fdf1d8",
+        "info": "#0b7fa3",
+        "info_bg": "#ddf1f8",
 
         # Table
         "row": "#ffffff",
-        "row_alt": "#f8f8fc",
-        "row_sel": "#e0e7ff",
-        "row_hover": "#f0f0f8",
+        "row_alt": "#f8f9fd",
+        "row_sel": "#e7eaff",
+        "row_hover": "#f2f4fb",
+
+        # Misc
+        "chip": "#eef1f9",
+        "scrim": "#dfe3ee",
     },
 }
 
@@ -240,6 +254,55 @@ def font(size: int = 11, bold: bool = False) -> Tuple:
 
 
 # ──────────────────────────────────────────────
+#  Thread → UI pump
+#  Tkinter is not thread safe: calling widget.after() from a worker thread
+#  crashes with "main thread is not in main loop" or silently loses events.
+#  Workers push callables here; the Tk main loop drains the queue.
+# ──────────────────────────────────────────────
+import queue as _queue  # noqa: E402
+
+_UI_QUEUE: "_queue.Queue" = _queue.Queue()
+_UI_PUMP_STATE = {"running": False}
+
+
+def post_ui(fn) -> None:
+    """Queue a callable for execution on the Tk main thread (thread-safe)."""
+    if callable(fn):
+        _UI_QUEUE.put(fn)
+
+
+def start_ui_pump(root, interval_ms: int = 40) -> None:
+    """Start draining the cross-thread UI queue. Call once on the root window."""
+    if _UI_PUMP_STATE["running"]:
+        return
+    _UI_PUMP_STATE["running"] = True
+
+    def _pump():
+        try:
+            for _ in range(200):  # bounded work per tick keeps the UI responsive
+                try:
+                    fn = _UI_QUEUE.get_nowait()
+                except _queue.Empty:
+                    break
+                try:
+                    fn()
+                except Exception:
+                    import traceback
+
+                    traceback.print_exc()
+        finally:
+            try:
+                root.after(interval_ms, _pump)
+            except Exception:
+                _UI_PUMP_STATE["running"] = False
+
+    try:
+        root.after(interval_ms, _pump)
+    except Exception:
+        _UI_PUMP_STATE["running"] = False
+
+
+# ──────────────────────────────────────────────
 #  Design tokens — spacing / radius / type scale
 # ──────────────────────────────────────────────
 SPACE = {
@@ -255,25 +318,182 @@ RADIUS = {
     "lg": 16,
 }
 TYPE = {
-    "display": 26,
+    "display": 27,
     "title": 20,
     "section": 15,
     "body": 13,
-    "caption": 11,
-    "micro": 10,
+    "caption": 12,
+    "micro": 11,
 }
+# Layout rhythm
+SIDEBAR_W = 248
+PAGE_PAD = 26
+GAP = 16
+ROW_H = 46
+HEAD_H = 38
+
+# Type scale shortcuts
+TP_DISPLAY = 27
+TP_TITLE = 20
+TP_SECTION = 15
+TP_BODY = 13
+TP_CAPTION = 12
+TP_MICRO = 11
+
+
+# ──────────────────────────────────────────────
+#  Icon system — Segoe MDL2 / Fluent glyphs
+#  (falls back to geometric unicode where the font is missing)
+# ──────────────────────────────────────────────
+_MDL2 = {
+    "home": 0xE80F,
+    "api": 0xE943,          # code
+    "context": 0xE8F2,      # chat
+    "stats": 0xE9D2,        # bar chart
+    "packages": 0xE7B8,     # extension
+    "device": 0xE772,       # devices
+    "subagent": 0xE99A,     # robot
+    "settings": 0xE713,
+    "search": 0xE721,
+    "refresh": 0xE72C,
+    "add": 0xE710,
+    "delete": 0xE74D,
+    "edit": 0xE70F,
+    "save": 0xE74E,
+    "document": 0xE8A5,
+    "folder": 0xE8B7,
+    "copy": 0xE8C8,
+    "download": 0xE896,
+    "upload": 0xE898,
+    "contact": 0xE77B,
+    "info": 0xE946,
+    "check": 0xE73E,
+    "cancel": 0xE711,
+    "warning": 0xE7BA,
+    "error": 0xE783,
+    "network": 0xE968,
+    "globe": 0xE774,
+    "clock": 0xE823,
+    "play": 0xE768,
+    "stop": 0xE71A,
+    "sync": 0xE895,
+    "filter": 0xE71C,
+    "more": 0xE712,
+    "back": 0xE72B,
+    "chevron_down": 0xE70D,
+    "chevron_right": 0xE76C,
+    "star": 0xE735,
+    "bolt": 0xE945,
+    "tag": 0xE8EC,
+    "cloud": 0xE753,
+    "shield": 0xEA18,
+    "page": 0xE7C3,
+    "list": 0xEA37,
+    "grid": 0xF0E2,
+    "terminal": 0xE756,
+    "image": 0xEB9F,
+    "thinking": 0xE9CE,     # lightbulb-ish
+    "key": 0xE8D7,
+    "lock": 0xE72E,
+    "link": 0xE71B,
+    "send": 0xE724,
+    "expand": 0xE740,
+    "collapse": 0xE73F,
+    "history": 0xE81C,
+    "chart_line": 0xE9D9,
+    "money": 0xE8C7,
+    "gauge": 0xE9D2,
+    "sparkle": 0xE734,
+    "router": 0xE968,
+}
+
+# Geometric fallbacks for non-Windows hosts
+_FALLBACK = {
+    "home": "⌂", "api": "⌗", "context": "≡", "stats": "▤", "packages": "⧉",
+    "device": "▭", "subagent": "◈", "settings": "⚙", "search": "⌕",
+    "refresh": "↻", "add": "+", "delete": "✕", "edit": "✎", "save": "⤓",
+    "document": "▤", "folder": "▭", "copy": "⧉", "download": "↓",
+    "upload": "↑", "contact": "☺", "info": "i", "check": "✓",
+    "cancel": "✕", "warning": "!", "error": "✕", "network": "⌗",
+    "globe": "◎", "clock": "◷", "play": "▶", "stop": "■", "sync": "↻",
+    "filter": "▽", "more": "⋯", "back": "←", "chevron_down": "▾",
+    "chevron_right": "▸", "star": "★", "bolt": "⚡", "tag": "◇",
+    "cloud": "☁", "shield": "⛨", "page": "▯", "list": "☰", "grid": "▦",
+    "terminal": "▷_", "image": "▣", "thinking": "✷", "key": "⚿",
+    "lock": "▣", "link": "∞", "send": "➤", "expand": "⌄", "collapse": "⌃",
+    "history": "◷", "chart_line": "◠", "money": "¤", "gauge": "◔",
+    "sparkle": "✦", "router": "⌗",
+}
+
+_ICON_FAMILY_CACHE: list = []  # [str] once resolved
+
+
+def icon_family() -> str:
+    """Resolve the icon font once per process ('' when unavailable).
+
+    A failed probe is not cached: the first call may happen before any Tk root
+    exists, in which case we retry once the app is up.
+    """
+    if _ICON_FAMILY_CACHE and _ICON_FAMILY_CACHE[0]:
+        return _ICON_FAMILY_CACHE[0]
+    fam = ""
+    try:
+        import tkinter.font as tkfont
+
+        installed = set(tkfont.families())
+        for cand in ("Segoe Fluent Icons", "Segoe MDL2 Assets", "Segoe UI Symbol"):
+            if cand in installed:
+                fam = cand
+                break
+    except Exception:
+        fam = ""
+    if fam:
+        _ICON_FAMILY_CACHE.clear()
+        _ICON_FAMILY_CACHE.append(fam)
+    return fam
+
+
+def glyph(name: str, fallback: str = "·") -> str:
+    """Return the icon glyph for a semantic name."""
+    if icon_family() and name in _MDL2:
+        return chr(_MDL2[name])
+    return _FALLBACK.get(name, fallback)
+
+
+def icon_font(size: int = 16) -> tuple:
+    fam = icon_family() or _FONT_FAMILY
+    return (fam, size)
+
+
+def icon_label(master, name: str, size: int = 16, color: str | None = None,
+               bg: str | None = None, **kw):
+    """Tiny helper: a tk.Label rendered in the icon font."""
+    lbl = tk.Label(
+        master,
+        text=glyph(name),
+        font=icon_font(size),
+        fg=color or C["muted"],
+        bg=bg or C["bg"],
+        highlightthickness=0,
+        bd=0,
+        **kw,
+    )
+    return lbl
 
 
 # ──────────────────────────────────────────────
 #  Card — Elevated container with rounded corners
 # ──────────────────────────────────────────────
 class Card(ctk.CTkFrame):
-    """Elevated card. Soft elevation via border only (no nested pack shadow).
+    """Elevated surface used for every content block.
 
-    Nested shadow frames break parent pack/grid geometry; keep layout-safe.
+    Keeps the historical ``.inner`` / ``.body`` aliases. When ``hoverable`` is
+    set the border lifts to the accent tint while the pointer is inside the
+    card (with a short debounce so moving over child widgets does not flicker).
     """
 
-    def __init__(self, master, pad: int = 18, shadow: bool = False, **kw):
+    def __init__(self, master, pad: int = 18, shadow: bool = False,
+                 hoverable: bool = False, **kw):
         card_kw = {
             "corner_radius": RADIUS["md"],
             "fg_color": C["card"],
@@ -285,13 +505,44 @@ class Card(ctk.CTkFrame):
         self.inner = ctk.CTkFrame(self, fg_color="transparent")
         self.inner.pack(fill="both", expand=True, padx=pad, pady=pad)
         self.body = self.inner  # Compatibility alias
+        self._base_border = card_kw.get("border_color", C["line"])
+        if hoverable:
+            self.bind("<Enter>", self._hover_in)
+            self.bind("<Leave>", self._hover_out, add="+")
+
+    def _hover_in(self, _e=None):
+        try:
+            self.configure(border_color=C["accent"])
+        except Exception:
+            pass
+
+    def _hover_out(self, _e=None):
+        def _maybe():
+            try:
+                if self.winfo_containing(*self.winfo_pointerxy()) in (
+                    self, *self.winfo_children()
+                ):
+                    return
+            except Exception:
+                pass
+            try:
+                self.configure(border_color=self._base_border)
+            except Exception:
+                pass
+
+        try:
+            self.after(40, _maybe)
+        except Exception:
+            pass
 
 # ──────────────────────────────────────────────
 #  SoftButton — Modern rounded button
 # ──────────────────────────────────────────────
 class SoftButton(ctk.CTkButton):
-    """Modern button with multiple styles"""
-    
+    """Modern button with several visual kinds and optional leading icon."""
+
+    KINDS = ("primary", "default", "ghost", "danger", "success", "outline", "subtle")
+
     def __init__(
         self,
         master,
@@ -299,48 +550,77 @@ class SoftButton(ctk.CTkButton):
         command: Optional[Callable] = None,
         kind: str = "default",
         compact: bool = False,
+        icon: str = "",
         **kw,
     ):
-        # Style mapping
         styles = {
             "primary": {
                 "fg_color": C["accent"],
                 "hover_color": C["accent_h"],
                 "text_color": "#ffffff",
-            },
-            "danger": {
-                "fg_color": C["danger_bg"],
-                "hover_color": C["danger"],
-                "text_color": C["danger"],
-            },
-            "ghost": {
-                "fg_color": "transparent",
-                "hover_color": C["bg_subtle"],
-                "text_color": C["text2"],
+                "border_width": 0,
             },
             "default": {
                 "fg_color": C["bg_subtle"],
                 "hover_color": C["line2"],
                 "text_color": C["text"],
+                "border_width": 0,
+            },
+            "ghost": {
+                "fg_color": "transparent",
+                "hover_color": C["bg_subtle"],
+                "text_color": C["text2"],
+                "border_width": 0,
+            },
+            "subtle": {
+                "fg_color": C["chip"],
+                "hover_color": C["line2"],
+                "text_color": C["text2"],
+                "border_width": 0,
+            },
+            "outline": {
+                "fg_color": "transparent",
+                "hover_color": C["accent_soft"],
+                "text_color": C["text2"],
+                "border_width": 1,
+                "border_color": C["line2"],
+            },
+            "danger": {
+                "fg_color": C["danger_bg"],
+                "hover_color": C["danger"],
+                "text_color": C["danger"],
+                "border_width": 0,
+            },
+            "success": {
+                "fg_color": C["ok_bg"],
+                "hover_color": C["ok"],
+                "text_color": C["ok"],
+                "border_width": 0,
             },
         }
-        
-        style = styles.get(kind, styles["default"])
 
-        height = kw.pop("height", 32 if compact else 40)
+        style = dict(styles.get(kind, styles["default"]))
+
+        height = kw.pop("height", 32 if compact else 38)
         font_size = 12 if compact else 13
         if "font" not in kw:
             kw["font"] = ctk.CTkFont(size=font_size, weight="bold")
-        # Compact mode: tighter width based on text length
         if compact and "width" not in kw:
-            kw["width"] = max(52, len(text) * 16 + 20)
+            kw["width"] = max(56, len(text) * 15 + (26 if icon else 18))
+        if icon:
+            # Compose icon glyph into the button label — keeps a single click target.
+            text = f"{glyph(icon)}  {text}"
 
+        # Allow callers to override any style key without duplicate-kwarg errors
+        for key in ("fg_color", "hover_color", "text_color", "border_width", "border_color"):
+            if key in kw:
+                style.pop(key, None)
 
         super().__init__(
             master,
             text=text,
             command=self._safe_command,
-            corner_radius=RADIUS["sm"],
+            corner_radius=RADIUS["sm"] if compact else 10,
             height=height,
             **style,
             **kw,
@@ -352,7 +632,6 @@ class SoftButton(ctk.CTkButton):
         """Defer command execution so the click handler completes before
         the widget may be destroyed (avoids 'bad window path name')."""
         if self._user_command:
-            # Use after_idle to let tkinter finish internal focus/event processing
             self.after_idle(self._user_command)
 
 # ──────────────────────────────────────────────
@@ -362,20 +641,22 @@ class SoftEntry(ctk.CTkEntry):
     """Modern entry with placeholder + focus ring micro-interaction."""
 
     def __init__(self, master, placeholder: str = "", show: str = "", **kw):
+        kw.setdefault("height", 38)
+        kw.setdefault("corner_radius", RADIUS["sm"])
+        kw.setdefault("border_width", 1)
+        kw.setdefault("border_color", C["line2"])
+        kw.setdefault("fg_color", C["bg_elev"])
+        kw.setdefault("text_color", C["text"])
+        kw.setdefault("placeholder_text_color", C["faint"])
+        kw.setdefault("font", ctk.CTkFont(size=TP_BODY))
         super().__init__(
             master,
             placeholder_text=placeholder,
             show=show if show else None,
-            corner_radius=RADIUS["sm"],
-            border_width=1,
-            border_color=C["line"],
-            fg_color=C["bg_elev"],
-            text_color=C["text"],
-            placeholder_text_color=C["faint"],
             **kw,
         )
-        self.bind("<FocusIn>", self._on_focus_in)
-        self.bind("<FocusOut>", self._on_focus_out)
+        self.bind("<FocusIn>", self._on_focus_in, add="+")
+        self.bind("<FocusOut>", self._on_focus_out, add="+")
 
     def _on_focus_in(self, _e=None):
         try:
@@ -385,7 +666,7 @@ class SoftEntry(ctk.CTkEntry):
 
     def _on_focus_out(self, _e=None):
         try:
-            self.configure(border_color=C["line"])
+            self.configure(border_color=C["line2"])
         except Exception:
             pass
 
@@ -542,30 +823,35 @@ class DataTable(ctk.CTkFrame):
         self.selected_set: set = set()
         self.rows: List[dict] = []
         self._sel_guard = False
+        self._hover_iid: Optional[str] = None
 
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
         # ── ttk style ──
         style = ttk.Style()
-        style.theme_use("clam")
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
         style.configure(
             "PiTable.Treeview",
             background=C["bg_elev"],
-            foreground=C["text"],
+            foreground=C["text2"],
             fieldbackground=C["bg_elev"],
             rowheight=row_h,
             borderwidth=0,
-            font=font(12),
+            relief="flat",
+            font=font(TP_BODY),
         )
         style.configure(
             "PiTable.Treeview.Heading",
-            background=C["sidebar"],
-            foreground=C["text2"],
-            font=font(12, bold=True),
+            background=C["bg_subtle"],
+            foreground=C["muted"],
+            font=font(TP_CAPTION, bold=True),
             borderwidth=0,
             relief="flat",
-            padding=(12, 8),
+            padding=(14, 9),
         )
         style.map(
             "PiTable.Treeview",
@@ -574,7 +860,8 @@ class DataTable(ctk.CTkFrame):
         )
         style.map(
             "PiTable.Treeview.Heading",
-            background=[("active", C["sidebar"])],
+            background=[("active", C["bg_subtle"])],
+            foreground=[("active", C["text2"])],
         )
         # Alternating row tags
         self.tree = ttk.Treeview(
@@ -586,42 +873,76 @@ class DataTable(ctk.CTkFrame):
         )
         self.tree.tag_configure("odd", background=C["row_alt"])
         self.tree.tag_configure("even", background=C["row"])
-        self.tree.grid(row=0, column=0, sticky="nsew")
+        self.tree.tag_configure("hover", background=C["row_hover"])
+        self.tree.tag_configure("empty", foreground=C["faint"])
+        self.tree.grid(row=0, column=0, sticky="nsew", padx=(1, 0))
 
         # Scrollbar
         self.scroll = ctk.CTkScrollbar(
             self,
             orientation="vertical",
-            width=16,
-            corner_radius=0,
-            border_spacing=0,
-            fg_color=C["bg_elev"],
-            button_color=C["line"],
+            width=12,
+            corner_radius=6,
+            border_spacing=2,
+            fg_color="transparent",
+            button_color=C["line2"],
             button_hover_color=C["accent"],
             command=self.tree.yview,
         )
-        self.scroll.grid(row=0, column=1, sticky="ns")
+        self.scroll.grid(row=0, column=1, sticky="ns", padx=(0, 4), pady=4)
         self.tree.configure(yscrollcommand=self.scroll.set)
 
-        # Configure columns
-        mins = list(min_widths or [80] * len(self.columns))
+        # Configure columns — widths follow col_weights so long values breathe
+        weights = list(col_weights or [1] * len(self.columns))
+        if len(weights) != len(self.columns):
+            weights = [1] * len(self.columns)
+        mins = list(min_widths or [90] * len(self.columns))
         if len(mins) != len(self.columns):
-            mins = [80] * len(self.columns)
-        for i, (col_name, w) in enumerate(zip(self.columns, mins)):
-            self.tree.column(f"col{i}", width=w, minwidth=48, stretch=True)
+            mins = [90] * len(self.columns)
+        total_w = sum(weights) or 1
+        self._weights = weights
+        self._mins = mins
+        self._last_w = 0
+        for i, (col_name, w, mn) in enumerate(zip(self.columns, weights, mins)):
+            width = max(mn, int(900 * w / total_w))
+            self.tree.column(f"col{i}", width=width, minwidth=mn, stretch=True)
             self.tree.heading(f"col{i}", text=col_name, anchor="w")
+
+        # Re-balance column widths against the real pixel width of the widget
+        self.bind("<Configure>", self._on_resize, add="+")
 
         # Bind events
         self.tree.bind("<ButtonRelease-1>", self._on_click)
         self.tree.bind("<Double-1>", self._on_dbl)
         self.tree.bind("<Button-3>", self._on_right)
         self.tree.bind("<Button-2>", self._on_right)
+        self.tree.bind("<Motion>", self._on_motion)
+        self.tree.bind("<Leave>", self._on_leave, add="+")
 
     # ── Public API ──
 
-    def set_rows(self, rows: List[dict]):
-        self.rows = rows
-        self.selected = -1
+    def _on_resize(self, event=None):
+        """Distribute available width across columns using col_weights."""
+        try:
+            width = self.tree.winfo_width()
+        except Exception:
+            return
+        if width <= 60:
+            return
+        if abs(width - getattr(self, "_last_w", 0)) < 10:
+            return
+        self._last_w = width
+        weights = getattr(self, "_weights", [1] * len(self.columns))
+        mins = getattr(self, "_mins", [90] * len(self.columns))
+        total = sum(weights) or 1
+        avail = max(width - 18, 120)
+        for i, wt in enumerate(weights):
+            col_w = max(mins[i], int(avail * wt / total))
+            try:
+                self.tree.column(f"col{i}", width=col_w)
+            except Exception:
+                pass
+
     def _alive(self):
         try:
             return bool(self.tree.winfo_exists())
@@ -629,20 +950,72 @@ class DataTable(ctk.CTkFrame):
             return False
 
     def set_rows(self, rows: List[dict]):
+        """Replace all rows. Shows a friendly empty state when there is none."""
         if not self._alive():
             return
-        self.rows = rows
+        self.rows = list(rows or [])
+        self.selected = -1
+        self.selected_set = set()
+        self._hover_iid = None
         self._sel_guard = True
         try:
-            self.tree.delete(*self.tree.get_children())
-            for i, row in enumerate(rows):
+            children = self.tree.get_children()
+            if children:
+                self.tree.delete(*children)
+            if not self.rows:
+                span = [""] * len(self.columns)
+                if span:
+                    span[0] = "　暂无数据"
+                self.tree.insert("", "end", iid="__empty__", values=span, tags=("empty",))
+                return
+            for i, row in enumerate(self.rows):
                 vals = list(row.get("values") or [])
                 while len(vals) < len(self.columns):
                     vals.append("")
                 tag = "even" if i % 2 == 0 else "odd"
-                self.tree.insert("", "end", iid=str(i), values=vals[:len(self.columns)], tags=(tag,))
+                self.tree.insert(
+                    "", "end", iid=str(i),
+                    values=vals[: len(self.columns)], tags=(tag,),
+                )
         finally:
             self._sel_guard = False
+
+    def _on_motion(self, event=None):
+        if not self._alive():
+            return
+        try:
+            iid = self.tree.identify_row(event.y) if event is not None else ""
+        except Exception:
+            return
+        if iid == self._hover_iid:
+            return
+        if self._hover_iid and self.tree.exists(self._hover_iid):
+            try:
+                idx = int(self._hover_iid)
+                base = "even" if idx % 2 == 0 else "odd"
+                self.tree.item(self._hover_iid, tags=(base,))
+            except Exception:
+                pass
+        self._hover_iid = iid
+        if iid and iid != "__empty__":
+            try:
+                idx = int(iid)
+                base = "even" if idx % 2 == 0 else "odd"
+                self.tree.item(iid, tags=(base, "hover"))
+            except Exception:
+                pass
+
+    def _on_leave(self, _e=None):
+        if not self._alive():
+            return
+        iid, self._hover_iid = self._hover_iid, None
+        if iid and iid != "__empty__" and self.tree.exists(iid):
+            try:
+                idx = int(iid)
+                base = "even" if idx % 2 == 0 else "odd"
+                self.tree.item(iid, tags=(base,))
+            except Exception:
+                pass
 
     def get_selected(self) -> Optional[dict]:
         if not self._alive():
@@ -755,38 +1128,108 @@ class DataTable(ctk.CTkFrame):
 #  Toast notification
 # ──────────────────────────────────────────────
 class Toast(ctk.CTkToplevel):
-    def __init__(self, master, text: str, kind: str = "info", ms: int = 1600):
+    """Lightweight toast: icon + message, fades in near the top of the window."""
+
+    _STACK = []  # active toasts, so they stack instead of overlapping
+
+    def __init__(self, master, text: str, kind: str = "info", ms: int = 1900):
         super().__init__(master)
         self.overrideredirect(True)
         self.attributes("-topmost", True)
-        
-        colors = {
-            "info": (C["accent"], "#ffffff"),
-            "ok": (C["ok"], "#ffffff"),
-            "error": (C["danger"], "#ffffff"),
-            "warn": (C["warn"], "#000000"),
+        try:
+            self.attributes("-alpha", 0.0)
+        except Exception:
+            pass
+
+        tone = {
+            "info": (C["accent"], "info"),
+            "ok": (C["ok"], "check"),
+            "success": (C["ok"], "check"),
+            "error": (C["danger"], "error"),
+            "warn": (C["warn"], "warning"),
         }
-        
-        bg, fg = colors.get(kind, colors["info"])
-        
-        # Rounded frame
-        frame = ctk.CTkFrame(self, fg_color=bg, corner_radius=10)
-        frame.pack(padx=2, pady=2)
-        
-        label = ctk.CTkLabel(
-            frame,
-            text=text,
-            font=ctk.CTkFont(size=13),
-            text_color=fg,
+        color, icon_name = tone.get(kind, tone["info"])
+
+        shell = ctk.CTkFrame(
+            self,
+            fg_color=C["bg_elev"],
+            corner_radius=12,
+            border_width=1,
+            border_color=C["line2"],
         )
-        label.pack(padx=20, pady=12)
-        
+        shell.pack(fill="both", expand=True)
+
+        bar = ctk.CTkFrame(shell, fg_color=color, width=4, corner_radius=2)
+        bar.pack(side="left", fill="y", padx=(8, 0), pady=10)
+
+        inner = ctk.CTkFrame(shell, fg_color="transparent")
+        inner.pack(side="left", padx=(10, 18), pady=11)
+
+        tk.Label(
+            inner, text=glyph(icon_name), font=icon_font(15),
+            fg=color, bg=C["bg_elev"], highlightthickness=0, bd=0,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(
+            inner, text=text, font=ctk.CTkFont(size=TP_BODY),
+            text_color=C["text"], anchor="w", justify="left",
+        ).pack(side="left")
+
         self.update_idletasks()
-        x = master.winfo_rootx() + (master.winfo_width() - self.winfo_width()) // 2
-        y = master.winfo_rooty() + 56
-        self.geometry(f"+{x}+{y}")
-        
-        self.after(ms, self.destroy)
+        try:
+            base_x = master.winfo_rootx() + (master.winfo_width() - self.winfo_width()) // 2
+            base_y = master.winfo_rooty() + 64
+        except Exception:
+            base_x = base_y = 100
+        offset = 0
+        for t in list(Toast._STACK):
+            try:
+                if t.winfo_exists():
+                    offset += t.winfo_height() + 8
+            except Exception:
+                pass
+        Toast._STACK = [t for t in Toast._STACK if self._alive(t)]
+        self.geometry(f"+{max(base_x, 0)}+{max(base_y + offset, 0)}")
+        Toast._STACK.append(self)
+
+        self._fade(0.0, 1.0, 6)
+        self.after(ms, lambda: self._fade(1.0, 0.0, 8, destroy=True))
+
+    @staticmethod
+    def _alive(w) -> bool:
+        try:
+            return bool(w.winfo_exists())
+        except Exception:
+            return False
+
+    def _fade(self, start: float, end: float, steps: int, destroy: bool = False):
+        try:
+            self.attributes("-alpha", start)
+        except Exception:
+            pass
+
+        def _step(i=0):
+            if not self._alive(self):
+                return
+            t = i / max(steps, 1)
+            alpha = start + (end - start) * t
+            try:
+                self.attributes("-alpha", max(0.0, min(1.0, alpha)))
+            except Exception:
+                pass
+            if i < steps:
+                self.after(16, lambda: _step(i + 1))
+            elif destroy:
+                try:
+                    if self in Toast._STACK:
+                        Toast._STACK.remove(self)
+                except Exception:
+                    pass
+                try:
+                    self.destroy()
+                except Exception:
+                    pass
+
+        _step(0)
 
 
 # ──────────────────────────────────────────────
@@ -903,12 +1346,419 @@ def alert_dialog(master, title: str, message: str, kind: str = "info"):
     win.lift()
     master.wait_window(win)
 
+# ══════════════════════════════════════════════
+#  Higher-level building blocks (v2 design system)
+# ══════════════════════════════════════════════
 
-def multi_select_models_dialog(master, models: List[dict], title: str = "选择要加入的模型", callback=None):
-    """Non-blocking model selection dialog. Calls callback(list[dict]) on close."""
+def _bind_deep(widget, sequence: str, func, add: str = "+") -> None:
+    """Bind an event on a widget and every descendant (post-construction)."""
+    try:
+        widget.bind(sequence, func, add)
+    except Exception:
+        pass
+    try:
+        children = widget.winfo_children()
+    except Exception:
+        return
+    for child in children:
+        _bind_deep(child, sequence, func, add)
+
+
+class Divider(ctk.CTkFrame):
+    """1px hairline separator."""
+
+    def __init__(self, master, vertical: bool = False, pad: int = 0, **kw):
+        kw.setdefault("fg_color", C["line"])
+        kw.setdefault("height", 1 if not vertical else 0)
+        kw.setdefault("width", 0 if not vertical else 1)
+        super().__init__(master, corner_radius=0, **kw)
+        self.pack_gap = pad
+
+
+class Badge(ctk.CTkFrame):
+    """Tiny rounded status chip: Badge(parent, "已启用", tone="ok")."""
+
+    TONES = {
+        "accent": ("accent_soft", "accent"),
+        "ok": ("ok_bg", "ok"),
+        "warn": ("warn_bg", "warn"),
+        "danger": ("danger_bg", "danger"),
+        "info": ("info_bg", "info"),
+        "muted": ("chip", "muted"),
+    }
+
+    def __init__(self, master, text: str, tone: str = "accent", icon: str = "", **kw):
+        bg_key, fg_key = self.TONES.get(tone, self.TONES["accent"])
+        super().__init__(master, fg_color=C[bg_key], corner_radius=7, **kw)
+        label = f"{glyph(icon)} {text}" if icon else text
+        self.label = ctk.CTkLabel(
+            self, text=label,
+            font=ctk.CTkFont(size=TP_MICRO, weight="bold"),
+            text_color=C[fg_key],
+        )
+        self.label.pack(padx=9, pady=3)
+
+
+class SectionHeader(ctk.CTkFrame):
+    """In-card section title with optional hint on the right."""
+
+    def __init__(self, master, title: str, hint: str = "", icon: str = "",
+                 **kw):
+        super().__init__(master, fg_color="transparent", **kw)
+        left = ctk.CTkFrame(self, fg_color="transparent")
+        left.pack(side="left")
+        if icon:
+            tk.Label(
+                left, text=glyph(icon), font=icon_font(TP_SECTION),
+                fg=C["accent"], bg=C["card"], highlightthickness=0, bd=0,
+            ).pack(side="left", padx=(0, 8))
+        self.title_label = ctk.CTkLabel(
+            left, text=title,
+            font=ctk.CTkFont(size=TP_SECTION, weight="bold"),
+            text_color=C["text"],
+        )
+        self.title_label.pack(side="left")
+        self.hint_label = None
+        if hint:
+            self.hint_label = ctk.CTkLabel(
+                self, text=hint,
+                font=ctk.CTkFont(size=TP_MICRO),
+                text_color=C["faint"],
+            )
+            self.hint_label.pack(side="right")
+
+
+class PageHeader(ctk.CTkFrame):
+    """Uniform page header: icon + title + subtitle on the left, actions right.
+
+    ``actions`` items may be ``(text, cmd, kind)`` or ``(text, cmd, kind, name)``
+    or a dict. Named buttons are exposed through ``.buttons`` so callers can
+    later reconfigure them (e.g. the context page's expand toggle).
+    """
+
+    def __init__(self, master, title: str, subtitle: str = "", icon: str = "",
+                 actions=None, **kw):
+        super().__init__(master, fg_color="transparent", **kw)
+        self.buttons = {}
+
+        top = ctk.CTkFrame(self, fg_color="transparent")
+        top.pack(fill="x")
+
+        left = ctk.CTkFrame(top, fg_color="transparent")
+        left.pack(side="left", anchor="n", fill="x", expand=True)
+
+        title_row = ctk.CTkFrame(left, fg_color="transparent")
+        title_row.pack(anchor="w")
+
+        if icon:
+            mark = ctk.CTkFrame(title_row, width=34, height=34,
+                                corner_radius=10, fg_color=C["accent_soft"])
+            mark.pack(side="left", padx=(0, 12))
+            mark.pack_propagate(False)
+            tk.Label(
+                mark, text=glyph(icon), font=icon_font(17),
+                fg=C["accent"], bg=C["accent_soft"],
+                highlightthickness=0, bd=0,
+            ).place(relx=0.5, rely=0.5, anchor="center")
+
+        self.title_label = ctk.CTkLabel(
+            title_row, text=title,
+            font=ctk.CTkFont(size=TP_DISPLAY, weight="bold"),
+            text_color=C["text"],
+        )
+        self.title_label.pack(side="left")
+
+        self.subtitle_label = None
+        if subtitle:
+            self.subtitle_label = ctk.CTkLabel(
+                left, text=subtitle,
+                font=ctk.CTkFont(size=TP_CAPTION),
+                text_color=C["muted"], anchor="w", justify="left",
+            )
+            self.subtitle_label.pack(anchor="w", pady=(6, 0))
+
+        if actions:
+            right = ctk.CTkFrame(top, fg_color="transparent")
+            right.pack(side="right", anchor="ne", padx=(16, 0))
+            rows = [ctk.CTkFrame(right, fg_color="transparent") for _ in range(2)]
+            rows[0].pack(anchor="e")
+            per_row = 5
+            need_second = len(actions) > per_row
+            if need_second:
+                rows[1].pack(anchor="e", pady=(6, 0))
+            for i, item in enumerate(actions):
+                if isinstance(item, dict):
+                    text = item.get("text", "")
+                    cmd = item.get("command")
+                    kind = item.get("kind", "default")
+                    name = item.get("name")
+                    icon_name = item.get("icon", "")
+                elif len(item) == 4:
+                    text, cmd, kind, name = item
+                    icon_name = ""
+                else:
+                    text, cmd, kind = item
+                    name = None
+                    icon_name = ""
+                host = rows[1] if need_second and i >= per_row else rows[0]
+                btn = SoftButton(host, text, cmd, kind=kind, compact=True,
+                                 icon=icon_name)
+                btn.pack(side="left", padx=(6, 0))
+                if name:
+                    self.buttons[name] = btn
+
+        self.after(0, self._grow_spacer)
+
+    def _grow_spacer(self):
+        pass
+
+    def set_subtitle(self, text: str):
+        try:
+            if self.subtitle_label is not None:
+                self.subtitle_label.configure(text=text)
+        except Exception:
+            pass
+
+
+class StatCard(ctk.CTkFrame):
+    """KPI tile: tone-tinted icon, label, big value and a footnote."""
+
+    TONES = {
+        "accent": ("accent_soft", "accent"),
+        "ok": ("ok_bg", "ok"),
+        "warn": ("warn_bg", "warn"),
+        "danger": ("danger_bg", "danger"),
+        "info": ("info_bg", "info"),
+        "neutral": ("chip", "text2"),
+    }
+
+    def __init__(self, master, label: str, value: str = "—", hint: str = "",
+                 icon: str = "gauge", tone: str = "accent", **kw):
+        super().__init__(
+            master, fg_color=C["card"], corner_radius=RADIUS["md"],
+            border_width=1, border_color=C["line"], **kw,
+        )
+        bg_key, fg_key = self.TONES.get(tone, self.TONES["accent"])
+        self._tone_bg, self._tone_fg = C[bg_key], C[fg_key]
+
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=18, pady=16)
+
+        head = ctk.CTkFrame(body, fg_color="transparent")
+        head.pack(fill="x")
+
+        mark = ctk.CTkFrame(head, width=28, height=28, corner_radius=8,
+                            fg_color=self._tone_bg)
+        mark.pack(side="left", padx=(0, 10))
+        mark.pack_propagate(False)
+        tk.Label(
+            mark, text=glyph(icon), font=icon_font(14),
+            fg=self._tone_fg, bg=self._tone_bg,
+            highlightthickness=0, bd=0,
+        ).place(relx=0.5, rely=0.5, anchor="center")
+
+        ctk.CTkLabel(
+            head, text=label,
+            font=ctk.CTkFont(size=TP_CAPTION),
+            text_color=C["muted"],
+        ).pack(side="left")
+
+        self.value_label = ctk.CTkLabel(
+            body, text=str(value),
+            font=ctk.CTkFont(size=30, weight="bold"),
+            text_color=C["text"], anchor="w",
+        )
+        self.value_label.pack(anchor="w", pady=(10, 0))
+
+        self.hint_label = ctk.CTkLabel(
+            body, text=hint or " ",
+            font=ctk.CTkFont(size=TP_MICRO),
+            text_color=C["faint"], anchor="w", justify="left",
+        )
+        self.hint_label.pack(anchor="w", pady=(2, 0))
+
+    def set_value(self, value, hint: str | None = None, tone: str | None = None):
+        try:
+            self.value_label.configure(text=str(value))
+            if hint is not None:
+                self.hint_label.configure(text=hint)
+            if tone:
+                bg_key, fg_key = self.TONES.get(tone, self.TONES["accent"])
+                self._tone_bg, self._tone_fg = C[bg_key], C[fg_key]
+        except Exception:
+            pass
+
+
+class ActionCard(ctk.CTkFrame):
+    """Clickable shortcut tile used on the home page."""
+
+    def __init__(self, master, title: str, desc: str = "", icon: str = "bolt",
+                 command=None, tone: str = "accent", **kw):
+        super().__init__(
+            master, fg_color=C["card"], corner_radius=RADIUS["md"],
+            border_width=1, border_color=C["line"], **kw,
+        )
+        bg_key, fg_key = StatCard.TONES.get(tone, StatCard.TONES["accent"])
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=16, pady=14)
+
+        row = ctk.CTkFrame(body, fg_color="transparent")
+        row.pack(fill="x")
+
+        mark = ctk.CTkFrame(row, width=30, height=30, corner_radius=9,
+                            fg_color=C[bg_key])
+        mark.pack(side="left", padx=(0, 10))
+        mark.pack_propagate(False)
+        tk.Label(
+            mark, text=glyph(icon), font=icon_font(15),
+            fg=C[fg_key], bg=C[bg_key], highlightthickness=0, bd=0,
+        ).place(relx=0.5, rely=0.5, anchor="center")
+
+        ctk.CTkLabel(
+            row, text=title,
+            font=ctk.CTkFont(size=14, weight="bold"),
+            text_color=C["text"], anchor="w",
+        ).pack(side="left")
+
+        arrow = tk.Label(
+            row, text=glyph("chevron_right"), font=icon_font(11),
+            fg=C["faint"], bg=C["card"], highlightthickness=0, bd=0,
+        )
+        arrow.pack(side="right")
+
+        if desc:
+            ctk.CTkLabel(
+                body, text=desc, font=ctk.CTkFont(size=TP_MICRO),
+                text_color=C["muted"], anchor="w", justify="left",
+                wraplength=260,
+            ).pack(anchor="w", pady=(8, 0))
+
+        self._command = command
+        self._base_border = C["line"]
+        if command:
+            _bind_deep(self, "<Button-1>", self._click)
+            _bind_deep(self, "<Enter>", self._enter)
+            _bind_deep(self, "<Leave>", self._leave)
+
+    def _click(self, _e=None):
+        if self._command:
+            try:
+                self.after_idle(self._command)
+            except Exception:
+                self._command()
+
+    def _enter(self, _e=None):
+        try:
+            self.configure(border_color=C["accent"])
+        except Exception:
+            pass
+
+    def _leave(self, _e=None):
+        try:
+            self.configure(border_color=self._base_border)
+        except Exception:
+            pass
+
+
+class EmptyState(ctk.CTkFrame):
+    """Centered placeholder for empty lists / first-run screens."""
+
+    def __init__(self, master, title: str = "暂无数据", desc: str = "",
+                 icon: str = "info", action=None, action_text: str = "", **kw):
+        super().__init__(master, fg_color="transparent", **kw)
+        box = ctk.CTkFrame(self, fg_color="transparent")
+        box.pack(expand=True)
+
+        mark = ctk.CTkFrame(box, width=52, height=52, corner_radius=16,
+                            fg_color=C["bg_subtle"])
+        mark.pack(pady=(0, 14))
+        mark.pack_propagate(False)
+        tk.Label(
+            mark, text=glyph(icon), font=icon_font(22),
+            fg=C["faint"], bg=C["bg_subtle"], highlightthickness=0, bd=0,
+        ).place(relx=0.5, rely=0.5, anchor="center")
+
+        ctk.CTkLabel(
+            box, text=title, font=ctk.CTkFont(size=TP_SECTION, weight="bold"),
+            text_color=C["text2"],
+        ).pack()
+        if desc:
+            ctk.CTkLabel(
+                box, text=desc, font=ctk.CTkFont(size=TP_MICRO),
+                text_color=C["faint"], justify="center", wraplength=360,
+            ).pack(pady=(6, 0))
+        if action and action_text:
+            SoftButton(box, action_text, action, kind="primary", icon="add").pack(
+                pady=(16, 0)
+            )
+
+
+def metric_strip(master, items, **kw):
+    """Horizontal row of StatCards. ``items`` = [(label, value, hint, icon, tone)]."""
+    row = ctk.CTkFrame(master, fg_color="transparent", **kw)
+    cards = []
+    for i, item in enumerate(items):
+        label, value = item[0], item[1]
+        hint = item[2] if len(item) > 2 else ""
+        icon = item[3] if len(item) > 3 else "gauge"
+        tone = item[4] if len(item) > 4 else "accent"
+        card = StatCard(row, label, value, hint, icon=icon, tone=tone)
+        card.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 12, 0))
+        row.grid_columnconfigure(i, weight=1, uniform="kpi")
+        cards.append(card)
+    return row, cards
+
+
+class ScrolledPanel(ctk.CTkScrollableFrame):
+    """Scrollable content panel with themed scrollbar — used by long pages."""
+
+    def __init__(self, master, **kw):
+        kw.setdefault("fg_color", "transparent")
+        kw.setdefault("scrollbar_button_color", C["line2"])
+        kw.setdefault("scrollbar_button_hover_color", C["accent"])
+        super().__init__(master, **kw)
+
+
+# ══════════════════════════════════════════════
+#  Model picker — real multi-select + image capability
+# ══════════════════════════════════════════════
+
+def _model_image_support(model: dict) -> bool:
+    """Explicit declaration wins; otherwise use the model-id heuristic."""
+    try:
+        from api_manager import guess_image_support, model_supports_image
+
+        if model_supports_image(model):
+            return True
+        if isinstance(model, dict):
+            compat = model.get("compat")
+            if isinstance(compat, dict) and (
+                "supportsImages" in compat or "supportsImage" in compat
+            ):
+                return bool(compat.get("supportsImages") or compat.get("supportsImage"))
+            if isinstance(model.get("input"), list) and model.get("input"):
+                return any(str(x).lower() == "image" for x in model["input"])
+            return guess_image_support(str(model.get("id") or ""))
+    except Exception:
+        pass
+    compat = (model or {}).get("compat") or {}
+    return bool(isinstance(compat, dict) and compat.get("supportsImages"))
+
+
+def multi_select_models_dialog(master, models: List[dict],
+                               title: str = "选择要加入的模型", callback=None):
+    """Batch model picker.
+
+    - real multi-select (Ctrl / Shift / Ctrl+A, plus 全选 / 反选 buttons)
+    - live filter box
+    - per-row image (vision) capability, toggled in bulk for the selection
+    - returns ``list[dict]`` with ``id``, ``contextWindow``, ``reasoning`` and
+      ``compat.supportsImages``
+    """
     if callback is None:
-        callback = lambda _: None
-    
+        def callback(_):
+            return None
+
     try:
         old = getattr(master, "_model_dialog_win", None)
         if old is not None and old.winfo_exists():
@@ -917,276 +1767,171 @@ def multi_select_models_dialog(master, models: List[dict], title: str = "选择�
             return
     except Exception:
         pass
-    
+
+    state = {"image": {}, "items": []}
+    for m in models or []:
+        if not isinstance(m, dict):
+            continue
+        mid = str(m.get("id", "")).strip()
+        if not mid:
+            continue
+        state["image"][mid] = _model_image_support(m)
+        state["items"].append(m)
+
     win = ctk.CTkToplevel(master)
     win.title(title)
     win.transient(master)
-    win.resizable(False, False)
+    win.configure(fg_color=C["bg"])
     win.attributes("-topmost", True)
-    
-    card = ctk.CTkFrame(win, fg_color=C["bg_elev"], corner_radius=16)
-    card.pack(padx=2, pady=2, fill="both", expand=True)
-    
-    inner = ctk.CTkFrame(card, fg_color="transparent")
-    inner.pack(padx=20, pady=18, fill="both", expand=True)
-    
+
+    shell = ctk.CTkFrame(win, fg_color=C["bg"], corner_radius=0)
+    shell.pack(fill="both", expand=True, padx=18, pady=16)
+
+    head = ctk.CTkFrame(shell, fg_color="transparent")
+    head.pack(fill="x")
     ctk.CTkLabel(
-        inner,
-        text=title,
-        font=ctk.CTkFont(size=17, weight="bold"),
+        head, text=title,
+        font=ctk.CTkFont(size=TP_TITLE, weight="bold"),
         text_color=C["text"],
-    ).pack(anchor="w")
-    
-    ctk.CTkLabel(
-        inner,
-        text="按住 ⌘ 或 Ctrl 可多选。已存在的模型会自动跳过。",
-        font=ctk.CTkFont(size=12),
+    ).pack(side="left")
+    count_lbl = ctk.CTkLabel(
+        head, text="", font=ctk.CTkFont(size=TP_CAPTION),
         text_color=C["muted"],
-    ).pack(anchor="w", pady=(6, 12))
-    
-    # Dedupe models
-    items: List[Tuple[str, str]] = []
-    seen = set()
-    for m in models:
-        mid = str(m.get("id", "")).strip()
-        if not mid or mid in seen:
-            continue
-        seen.add(mid)
-        name = str(m.get("name", mid)).strip() or mid
-        ctx = m.get("contextWindow")
-        items.append((mid, name, ctx))
-    # Header + scrollable list
-    all_state = [False]
-    cb_all_var = ctk.IntVar(value=0)
-    sel_vars: List[tk.IntVar] = []
-    row_frames: List[tk.Frame] = []
-    
-    header = ctk.CTkFrame(inner, fg_color="transparent", height=32)
-    header.pack(fill="x")
-    header.pack_propagate(False)
-    header.grid_columnconfigure(0, weight=0, minsize=42)
-    header.grid_columnconfigure(1, weight=3)
-    header.grid_columnconfigure(2, weight=2)
-    header.grid_columnconfigure(3, weight=1)
-    
-    def _apply_row_color_safe(_row, _sv, _idx):
-        try:
-            if _sv.get():
-                _bg = C["row_sel"]
-            else:
-                _bg = C["row_alt"] if _idx % 2 == 1 else C["row"]
-            _row.configure(bg=_bg)
-            for child in _row.winfo_children():
-                child.configure(bg=_bg)
-        except Exception:
-            pass
-    
-    def _on_all_change():
-        v = cb_all_var.get()
-        for sv in sel_vars:
-            sv.set(v)
-        all_state[0] = v == 1
-        for i, (rf, sv) in enumerate(zip(row_frames, sel_vars)):
-            _apply_row_color_safe(rf, sv, i)
-    
-    select_all_cb = ctk.CTkCheckBox(
-        header, text="", variable=cb_all_var, command=_on_all_change,
-        width=22, height=22, corner_radius=4,
-        fg_color=C["accent"], hover_color=C["accent_h"],
-        border_color=C["line2"],
     )
-    select_all_cb.grid(row=0, column=0, padx=(4, 8), sticky="w")
-    
-    ctk.CTkLabel(
-        header, text="模型 ID",
-        font=ctk.CTkFont(size=12, weight="bold"),
-        text_color=C["muted"], anchor="w",
-    ).grid(row=0, column=1, sticky="ew", padx=(0, 8))
-    ctk.CTkLabel(
-        header, text="名称",
-        font=ctk.CTkFont(size=12, weight="bold"),
-        text_color=C["muted"], anchor="w",
-    ).grid(row=0, column=2, sticky="ew", padx=(0, 6))
-    ctk.CTkLabel(
-        header, text="上下文",
-        font=ctk.CTkFont(size=12, weight="bold"),
-        text_color=C["muted"], anchor="w",
-    ).grid(row=0, column=3, sticky="ew", padx=(0, 6))
-    list_window = ctk.CTkFrame(inner, fg_color=C["bg_subtle"], corner_radius=10)
-    list_window.pack(fill="both", expand=True, pady=(4, 0))
-    
-    scroll_canvas = tk.Canvas(list_window, bg=C["bg_subtle"], highlightthickness=0, bd=0)
-    vbar = tk.Scrollbar(list_window, orient="vertical", command=scroll_canvas.yview)
-    vbar.pack(side="right", fill="y")
-    scroll_canvas.pack(side="left", fill="both", expand=True)
-    scroll_canvas.configure(yscrollcommand=vbar.set)
-    
-    rows_host = tk.Frame(scroll_canvas, bg=C["bg_subtle"], highlightthickness=0, bd=0)
-    rows_win = scroll_canvas.create_window(0, 0, window=rows_host, anchor="nw")
-    
-    def _on_scroll():
-        try:
-            scroll_canvas.configure(scrollregion=scroll_canvas.bbox("all"))
-            w = scroll_canvas.winfo_width()
-            if w > 1:
-                scroll_canvas.itemconfigure(rows_win, width=w)
-        except Exception:
-            pass
-    rows_host.bind("<Configure>", lambda _e: _on_scroll())
-    scroll_canvas.bind("<Configure>", lambda e: scroll_canvas.itemconfigure(rows_win, width=e.width))
-    
-    def _wheel(e):
-        try:
-            if e.delta:
-                if sys.platform == 'darwin':
-                    scroll_canvas.yview_scroll(int(-e.delta * 2), "units")
-                else:
-                    scroll_canvas.yview_scroll(int(-e.delta / 120), "units")
-            elif getattr(e, "num", 0) == 4:
-                scroll_canvas.yview_scroll(-1, "units")
-            elif getattr(e, "num", 0) == 5:
-                scroll_canvas.yview_scroll(1, "units")
-        except Exception:
-            pass
-    scroll_canvas.bind("<MouseWheel>", _wheel)
-    scroll_canvas.bind("<Button-4>", _wheel)
-    scroll_canvas.bind("<Button-5>", _wheel)
-    
-    # tk.Checkbutton style
-    _cb_style = {
-        "bg": C["bg_subtle"],
-        "fg": C["accent"],
-        "selectcolor": C["bg_elev"],
-        "activebackground": C["bg_subtle"],
-        "activeforeground": C["accent"],
-        "highlightthickness": 0,
-        "bd": 0,
-        "relief": "flat",
-        "indicatoron": True,
-        "anchor": "w",
-    }
-    
-    def _redraw_rows():
-        for rf in row_frames:
-            try:
-                rf.destroy()
-            except Exception:
-                pass
-        row_frames.clear()
-        sel_vars.clear()
-        for i, (mid, name, ctx) in enumerate(items):
-            sv = tk.IntVar(value=1 if all_state[0] else 0)
-            bg = C["row_alt"] if i % 2 == 1 else C["row"]
-            row = tk.Frame(rows_host, bg=bg, highlightthickness=0, bd=0, height=32)
-            row.pack(fill="x", padx=2, pady=1)
-            row.pack_propagate(False)
-            row.grid_columnconfigure(1, weight=3)
-            row.grid_columnconfigure(2, weight=2)
-            row.grid_columnconfigure(3, weight=1)
+    count_lbl.pack(side="right")
 
-            def _toggle(_sv=sv, _row=row, _i=i):
-                if _sv.get():
-                    _sv.set(0)
-                else:
-                    _sv.set(1)
-                _apply_row_color(_row, _sv, _i)
-                _sync_all_state()
-            row.bind("<Button-1>", lambda _e, _f=_toggle: _f())
-            
-            def _apply_row_color(_row, _sv, _idx):
-                try:
-                    if _sv.get():
-                        _row.configure(bg=C["row_sel"])
-                        for child in _row.winfo_children():
-                            child.configure(bg=C["row_sel"])
-                    else:
-                        _bg = C["row_alt"] if _idx % 2 == 1 else C["row"]
-                        _row.configure(bg=_bg)
-                        for child in _row.winfo_children():
-                            child.configure(bg=_bg)
-                except Exception:
-                    pass
-            
-            cb = tk.Checkbutton(
-                row, variable=sv,
-                command=lambda _sv=sv, _row=row, _i=i: (_apply_row_color(_row, _sv, _i), _sync_all_state()),
-                **{**_cb_style, "bg": bg},
-            )
-            cb.grid(row=0, column=0, padx=(8, 6), pady=4, sticky="w")
-            
-            lbl_id = tk.Label(
-                row, text=mid, anchor="w", justify="left",
-                font=font(12), fg=C["text"], bg=bg, highlightthickness=0, bd=0,
-            )
-            lbl_id.grid(row=0, column=1, sticky="ew", padx=(0, 8))
-            
-            lbl_name = tk.Label(
-                row, text=name, anchor="w", justify="left",
-                font=font(11), fg=C["muted"], bg=bg, highlightthickness=0, bd=0,
-            )
-            lbl_name.grid(row=0, column=2, sticky="ew", padx=(0, 6))
+    tools = ctk.CTkFrame(shell, fg_color="transparent")
+    tools.pack(fill="x", pady=(12, 10))
 
-            ctx_text = ""
-            if ctx:
-                try:
-                    cval = int(ctx)
-                    ctx_text = f"{cval / 1000:.0f}K" if cval >= 1000 else str(cval)
-                except (TypeError, ValueError):
-                    ctx_text = str(ctx)
-            lbl_ctx = tk.Label(
-                row, text=ctx_text, anchor="w", justify="left",
-                font=font(11), fg=C["accent_text"] if ctx_text else C["muted"],
-                bg=bg, highlightthickness=0, bd=0,
-            )
-            lbl_ctx.grid(row=0, column=3, sticky="ew", padx=(0, 8))
+    search = SoftEntry(tools, placeholder="搜索模型 ID / 名称…", width=260)
+    search.pack(side="left")
 
-            def _row_wheel(e, _f=_wheel): _f(e)
-            for w in (row, cb, lbl_id, lbl_name, lbl_ctx):
-                w.bind("<MouseWheel>", _row_wheel, add=True)
-                w.bind("<Button-4>", _row_wheel, add=True)
-                w.bind("<Button-5>", _row_wheel, add=True)
-            
-            sel_vars.append(sv)
-            row_frames.append(row)
-            _apply_row_color(row, sv, i)
-        _on_scroll()
-    
-    def _sync_all_state():
+    image_hint = ctk.CTkLabel(
+        tools, text="",
+        font=ctk.CTkFont(size=TP_MICRO), text_color=C["faint"],
+    )
+    image_hint.pack(side="right")
+
+    # ── table ──
+    table_wrap = ctk.CTkFrame(shell, fg_color=C["card"], corner_radius=12,
+                              border_width=1, border_color=C["line"])
+    table_wrap.pack(fill="both", expand=True)
+
+    style = ttk.Style()
+    try:
+        style.theme_use("clam")
+    except Exception:
+        pass
+    style.configure("Picker.Treeview", background=C["card"], fieldbackground=C["card"],
+                    foreground=C["text2"], rowheight=36, borderwidth=0, font=font(TP_BODY))
+    style.configure("Picker.Treeview.Heading", background=C["bg_subtle"],
+                    foreground=C["muted"], font=font(TP_MICRO, bold=True),
+                    borderwidth=0, relief="flat", padding=(10, 7))
+    style.map("Picker.Treeview", background=[("selected", C["row_sel"])],
+              foreground=[("selected", C["text"])])
+
+    cols = ("pid", "name", "ctx", "img", "reason")
+    tree = ttk.Treeview(table_wrap, columns=cols, show="headings",
+                        selectmode="extended", style="Picker.Treeview", height=14)
+    widths = {"pid": 340, "name": 300, "ctx": 80, "img": 96, "reason": 72}
+    heads = {"pid": "模型 ID", "name": "名称", "ctx": "上下文",
+             "img": "图片", "reason": "推理"}
+    for col in cols:
+        tree.heading(col, text=heads[col], anchor="w")
+        tree.column(col, width=widths[col], minwidth=60,
+                    anchor="w" if col in ("pid", "name") else "center",
+                    stretch=col in ("pid", "name"))
+    sb = ctk.CTkScrollbar(table_wrap, command=tree.yview, width=12,
+                          fg_color="transparent", button_color=C["line2"],
+                          button_hover_color=C["accent"])
+    tree.configure(yscrollcommand=sb.set)
+    tree.pack(side="left", fill="both", expand=True, padx=(2, 0), pady=2)
+    sb.pack(side="right", fill="y", padx=(0, 4), pady=4)
+
+    visible = {"ids": []}
+
+    def ctx_text(m):
+        cw = m.get("contextWindow")
         try:
-            n_sel = sum(1 for sv in sel_vars if sv.get())
-            if n_sel == 0:
-                cb_all_var.set(0)
-                all_state[0] = False
-            elif n_sel == len(sel_vars):
-                cb_all_var.set(1)
-                all_state[0] = True
-            else:
-                cb_all_var.set(0)
-                all_state[0] = False
-        except Exception:
-            pass
-    
-    def _get_selected() -> List[dict]:
-        out = []
-        for sv, (mid, _name, ctx) in zip(sel_vars, items):
-            if sv.get():
-                entry: dict = {"id": mid}
-                if ctx is not None:
-                    entry["contextWindow"] = ctx
-                out.append(entry)
-        return out
-    
-    if items:
-        _redraw_rows()
-    
-    bar = ctk.CTkFrame(inner, fg_color="transparent")
-    bar.pack(fill="x", pady=(14, 0))
-    
+            cw = int(cw)
+            return f"{cw // 1000}K" if cw >= 1000 else str(cw)
+        except (TypeError, ValueError):
+            return "—"
+
+    def render(keep_selection=True):
+        chosen = set(tree.selection()) if keep_selection else set()
+        tree.delete(*tree.get_children())
+        q = search.get().strip().lower()
+        visible["ids"] = []
+        for m in state["items"]:
+            mid = str(m.get("id", ""))
+            name = str(m.get("name") or mid)
+            if q and q not in mid.lower() and q not in name.lower():
+                continue
+            img = "✓ 支持" if state["image"].get(mid) else "—"
+            reason = "✓" if m.get("reasoning") else "—"
+            tree.insert("", "end", iid=mid,
+                        values=(mid, name, ctx_text(m), img, reason))
+            visible["ids"].append(mid)
+        if keep_selection:
+            for iid in chosen:
+                if tree.exists(iid):
+                    tree.selection_add(iid)
+        update_count()
+
+    def update_count():
+        n = len(tree.selection())
+        img_n = sum(1 for iid in tree.selection() if state["image"].get(iid))
+        count_lbl.configure(text=f"共 {len(visible['ids'])} 个 · 已选 {n} 个")
+        image_hint.configure(
+            text=f"选中项中 {img_n} 个标记为图片输入" if n else "提示：Ctrl/Shift 多选，Ctrl+A 全选"
+        )
+
+    def on_select(_e=None):
+        update_count()
+        sync_default_btn()
+
+    tree.bind("<<TreeviewSelect>>", on_select)
+    search.bind("<KeyRelease>", lambda _e: render())
+
+    def select_all():
+        tree.selection_set(visible["ids"])
+        update_count()
+        sync_default_btn()
+
+    def invert():
+        cur = set(tree.selection())
+        tree.selection_set([i for i in visible["ids"] if i not in cur])
+        update_count()
+        sync_default_btn()
+
+    def mark_image(flag: bool):
+        for iid in tree.selection():
+            state["image"][iid] = flag
+        render()
+        update_count()
+
+    def on_double(_e=None):
+        iid = tree.focus()
+        if not iid:
+            return
+        state["image"][iid] = not state["image"].get(iid)
+        render()
+
+    tree.bind("<Double-1>", on_double)
+
+    bar = ctk.CTkFrame(shell, fg_color="transparent")
+    bar.pack(fill="x", pady=(12, 0))
+
+    SoftButton(bar, "全选", select_all, kind="ghost", compact=True, icon="check").pack(side="left")
+    SoftButton(bar, "反选", invert, kind="ghost", compact=True, icon="sync").pack(side="left", padx=(6, 0))
+    SoftButton(bar, "标记图片", lambda: mark_image(True), kind="outline", compact=True,
+               icon="image").pack(side="left", padx=(14, 0))
+    SoftButton(bar, "取消图片", lambda: mark_image(False), kind="ghost", compact=True).pack(
+        side="left", padx=(6, 0))
+
     _closed = [False]
-    
-    # Prevent GC from destroying the window after function returns
-    master._model_dialog_win = win
-    
+
     def close():
         if _closed[0]:
             return
@@ -1199,62 +1944,105 @@ def multi_select_models_dialog(master, models: List[dict], title: str = "选择�
             win.grab_release()
         except Exception:
             pass
-        win.destroy()
-    
+        try:
+            win.destroy()
+        except Exception:
+            pass
+
+    def collect():
+        out = []
+        for iid in tree.selection():
+            m = next((x for x in state["items"] if str(x.get("id")) == iid), None)
+            if m is None:
+                out.append({"id": iid})
+                continue
+            entry = {"id": iid}
+            if m.get("contextWindow") is not None:
+                entry["contextWindow"] = m.get("contextWindow")
+            if m.get("reasoning"):
+                entry["reasoning"] = True
+            compat = dict(m.get("compat") or {}) if isinstance(m.get("compat"), dict) else {}
+            if state["image"].get(iid):
+                compat["supportsImages"] = True
+            else:
+                compat.pop("supportsImages", None)
+            if compat:
+                entry["compat"] = compat
+            out.append(entry)
+        return out
+
     def ok():
-        result = _get_selected()
+        res = collect()
+        if not res:
+            return
         close()
-        callback(result)
-    
+        callback(res)
+
     def cancel():
         close()
         callback([])
-    
-    def set_default_and_close():
-        selected = _get_selected()
-        if selected:
-            mid = str(selected[0].get("id", "") if isinstance(selected[0], dict) else selected[0])
-            try:
-                app = getattr(master, 'master_app', None)
-                if app and getattr(master, 'provider_name', ''):
-                    app.settings.set_defaults(provider=master.provider_name, model=mid)
-                    app.toast(f"已设为默认模型: {mid}", "ok")
-                    app.show_tab("api", force=True)
-            except Exception:
-                pass
+
+    default_btn = SoftButton(bar, "设为默认", None, kind="subtle", compact=True, icon="star")
+
+    def set_default():
+        res = collect()
+        if not res:
+            return
+        mid = res[0]["id"]
+        try:
+            app = getattr(master, "master_app", None) or getattr(master, "_app", None)
+            provider = getattr(master, "provider_name", "")
+            if app and provider:
+                app.settings.set_defaults(provider=provider, model=mid)
+                app.toast(f"已设为默认模型：{mid}", "ok")
+                app.show_tab("api", force=True)
+        except Exception:
+            pass
         close()
         callback([])
-    
-    SoftButton(bar, "取消", cancel, kind="ghost").pack(side="left")
-    SoftButton(bar, "设为默认模型", set_default_and_close, kind="default").pack(side="left", padx=(10, 0))
-    ctk.CTkFrame(bar, fg_color="transparent").pack(side="left", expand=True, fill="x")
-    SoftButton(bar, "加入配置", ok, kind="primary").pack(side="right")
-    
+
+    def sync_default_btn():
+        try:
+            n = len(tree.selection())
+            default_btn.configure(state="normal" if n else "disabled")
+        except Exception:
+            pass
+
+    default_btn.configure(command=set_default)
+    default_btn.pack(side="left", padx=(14, 0))
+    SoftButton(bar, "取消", cancel, kind="ghost", compact=True).pack(side="right")
+    ok_btn = SoftButton(bar, "加入配置", ok, kind="primary", compact=True, icon="check")
+    ok_btn.pack(side="right", padx=(0, 8))
+
     win.protocol("WM_DELETE_WINDOW", cancel)
     win.bind("<Escape>", lambda _e: cancel())
-    
+    tree.bind("<Control-a>", lambda _e: (select_all(), "break")[1])
+
+    master._model_dialog_win = win
+    render(keep_selection=False)
+    sync_default_btn()
+
     win.update_idletasks()
-    w, h = 780, 580
+    w = min(1180, max(820, master.winfo_width() - 80))
+    h = min(680, max(520, master.winfo_height() - 100))
     x = master.winfo_rootx() + (master.winfo_width() - w) // 2
     y = master.winfo_rooty() + (master.winfo_height() - h) // 2
-    win.geometry(f"{w}x{h}+{x}+{y}")
-    
+    win.geometry(f"{w}x{h}+{max(x, 0)}+{max(y, 0)}")
+    win.minsize(700, 480)
+
     try:
         win.grab_set()
     except Exception:
         pass
     win.lift()
     win.focus_force()
+    search.focus_set()
 
-    # Keep the dialog on top — transient windows on Windows sink behind the
-    # parent once they lose focus, which looks like the dialog "vanished".
-    def _lift_on_focus(_e=None):
+    def _lift(_e=None):
         try:
             if win.winfo_exists():
                 win.lift()
-                win.attributes("-topmost", True)
         except Exception:
             pass
 
-    win.bind("<FocusIn>", _lift_on_focus, add=True)
-    win.after(80, _lift_on_focus)
+    win.bind("<FocusIn>", _lift, add=True)

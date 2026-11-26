@@ -49,13 +49,20 @@ if BASE_DIR not in sys.path:
 import customtkinter as ctk
 from ui_theme import (
     C,
+    PAGE_PAD,
+    RADIUS,
+    SIDEBAR_W,
     SoftButton,
     SoftSelect,
     Toast,
     alert_dialog,
     confirm_dialog,
     font,
+    glyph,
+    icon_font,
     apply_tk_scaling,
+    post_ui,
+    start_ui_pump,
 )
 from nav_button import NavButton
 
@@ -167,8 +174,8 @@ class PiManagerApp(ctk.CTk):
         # Window setup — show window first, load data later
         self.title("pi Manager")
         self._set_app_icon()
-        self.geometry("1320x880")
-        self.minsize(1100, 740)
+        self.geometry("1240x820")
+        self.minsize(1040, 700)
 
         # State
         self.tab = "api"
@@ -192,6 +199,15 @@ class PiManagerApp(ctk.CTk):
         self._path_cache = self.paths
         self._data_loaded = False
 
+        # Thread → UI queue (Tkinter is not thread safe)
+        start_ui_pump(self)
+
+        # Window activation → restore the last focused entry (see _track_entry_focus)
+        self._last_entry_focus = None
+        self.bind_all("<FocusIn>", self._track_entry_focus, add="+")
+        self.bind("<FocusIn>", self._restore_entry_focus, add="+")
+        self.bind("<Map>", self._restore_entry_focus, add="+")
+
         # Build UI skeleton first (fast, no data)
         self._build_layout()
         self._center()
@@ -210,7 +226,7 @@ class PiManagerApp(ctk.CTk):
         try:
             page = ctk.CTkFrame(self.page_host, fg_color="transparent")
             page.pack(fill="both", expand=True)
-            self._pages["home"] = page
+            self._blank_home = page
             self._current_page = page
             self.tab = "home"
             self._highlight_nav("home")
@@ -219,14 +235,21 @@ class PiManagerApp(ctk.CTk):
             pass
 
     def _build_real_home(self):
-        """Replace the blank home placeholder with the real home page (post-paint)."""
-        if self.tab != "home":
-            return  # user navigated elsewhere; home stays cached and will rebuild on visit
-        try:
-            self._pages.pop("home", None)
-        except Exception:
-            pass
-        self.show_tab("home")
+        """Replace the blank placeholder with the real home page (post-paint)."""
+        blank = getattr(self, "_blank_home", None)
+        self._blank_home = None
+        if blank is not None:
+            try:
+                if self._current_page is blank:
+                    self._current_page = None
+                blank.pack_forget()
+                blank.destroy()
+            except Exception:
+                pass
+        # Never cache the placeholder: the real page is rebuilt on next visit
+        self._pages.pop("home", None)
+        if self.tab == "home":
+            self.show_tab("home")
 
     def _set_app_icon(self):
         """Set the application icon (Windows .ico, macOS .icns)."""
@@ -252,6 +275,46 @@ class PiManagerApp(ctk.CTk):
             if "bad window path name" in msg or "invalid command name" in msg:
                 return
         traceback.print_exception(exc, val, tb)
+
+    # ── Focus management ────────────────────────────────────────────────
+    # Symptom this fixes: type half a sentence, alt-tab away, come back — and no
+    # entry accepts keyboard input any more. Overrideredirect / topmost helper
+    # windows leave the Windows focus on a dead toplevel, so Tk keeps its own
+    # internal focus while the OS delivers keys nowhere.
+    def _track_entry_focus(self, event=None):
+        widget = getattr(event, "widget", None) if event is not None else None
+        if widget is None:
+            return
+        try:
+            cls = widget.winfo_class()
+        except Exception:
+            return
+        if cls in ("Entry", "TEntry", "Text"):
+            self._last_entry_focus = widget
+
+    def _restore_entry_focus(self, event=None):
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        widget = getattr(self, "_last_entry_focus", None)
+        if widget is None:
+            return
+        try:
+            if not widget.winfo_exists():
+                return
+        except Exception:
+            return
+        try:
+            self.after(30, lambda w=widget: self._safe_focus(w))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _safe_focus(widget):
+        try:
+            if widget.winfo_exists():
+                widget.focus_set()
+        except Exception:
+            pass
 
     def _init_data(self):
         """Load essential data after first paint. Sessions deferred until needed."""
@@ -290,150 +353,193 @@ class PiManagerApp(ctk.CTk):
         return self._path_cache
 
     def _center(self):
+        """Center the window on the active screen, clamped to the work area.
+
+        The old implementation used a hard-coded 1320x880 plus raw screen size,
+        which pushed the window off-screen on 150% DPI / multi-monitor setups.
+        """
         self.update_idletasks()
-        w, h = 1320, 880
-        x = max((self.winfo_screenwidth() - w) // 2, 0)
-        y = max((self.winfo_screenheight() - h) // 2, 0)
-        self.geometry(f"{w}x{h}+{x}+{y}")
+        try:
+            sw = int(self.winfo_screenwidth())
+            sh = int(self.winfo_screenheight())
+        except Exception:
+            sw, sh = 1600, 900
+        w = max(1024, min(1320, int(sw * 0.78)))
+        h = max(700, min(900, int(sh * 0.82)))
+        try:
+            self.geometry(f"{w}x{h}")
+            self.update_idletasks()
+            self.eval("tk::PlaceWindow . center")
+        except Exception:
+            x = max((sw - w) // 2, 0)
+            y = max((sh - h) // 2, 0)
+            self.geometry(f"{w}x{h}+{x}+{y}")
+        try:
+            self.update_idletasks()
+            x = max(0, min(self.winfo_x(), max(sw - w, 0)))
+            y = max(0, min(self.winfo_y(), max(sh - h, 0)))
+            self.geometry(f"+{x}+{y}")
+        except Exception:
+            pass
 
     def _build_layout(self):
-        # Main container
+        """Sidebar + top bar + page host. Rebuilt on theme switch."""
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
         # ── Sidebar ──
-        self.sidebar = ctk.CTkFrame(self, width=248, corner_radius=0, fg_color=C["sidebar"])
+        self.sidebar = ctk.CTkFrame(
+            self, width=SIDEBAR_W, corner_radius=0, fg_color=C["sidebar"], border_width=0
+        )
         self.sidebar.grid(row=0, column=0, sticky="nsew")
         self.sidebar.grid_propagate(False)
 
-        # Logo area — refined
-        logo_frame = tk.Frame(self.sidebar, bg=C["sidebar"], highlightthickness=0, bd=0)
-        logo_frame.pack(fill="x", padx=24, pady=(32, 24))
+        # Logo / brand
+        logo = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        logo.pack(fill="x", padx=18, pady=(22, 18))
 
-        # Logo mark — accent pill
-        logo_mark = ctk.CTkFrame(
-            logo_frame, width=36, height=36, corner_radius=10,
-            fg_color=C["accent"]
-        )
-        logo_mark.pack(side="left", padx=(0, 14))
-        logo_mark.pack_propagate(False)
+        mark = ctk.CTkFrame(logo, width=38, height=38, corner_radius=11,
+                            fg_color=C["accent"])
+        mark.pack(side="left", padx=(0, 12))
+        mark.pack_propagate(False)
         ctk.CTkLabel(
-            logo_mark, text="π", font=ctk.CTkFont(size=20, weight="bold"),
-            text_color=C["accent_text"]
-        ).pack(expand=True)
+            mark, text="π", font=ctk.CTkFont(size=21, weight="bold"),
+            text_color="#ffffff",
+        ).place(relx=0.5, rely=0.5, anchor="center")
 
+        brand = ctk.CTkFrame(logo, fg_color="transparent")
+        brand.pack(side="left", fill="x", expand=True)
         ctk.CTkLabel(
-            logo_frame,
-            text="pi Manager",
-            font=ctk.CTkFont(size=20, weight="bold"),
-            text_color=C["text"],
-        ).pack(side="left")
+            brand, text="pi Manager",
+            font=ctk.CTkFont(size=17, weight="bold"),
+            text_color=C["text"], anchor="w",
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            brand, text="本地 AI 配置控制台",
+            font=ctk.CTkFont(size=10), text_color=C["faint"], anchor="w",
+        ).pack(anchor="w", pady=(1, 0))
 
-        # Subtle separator
-        ctk.CTkFrame(
-            self.sidebar, fg_color=C["line"], height=1
-        ).pack(fill="x", padx=24, pady=(0, 20))
-
-        # Navigation — clean, refined
-        nav_frame = tk.Frame(self.sidebar, bg=C["sidebar"], highlightthickness=0, bd=0)
-        nav_frame.pack(fill="x", padx=16, pady=0)
-
+        # Navigation (grouped)
         self.nav_buttons = {}
-        self._nav_active_bar = {}  # accent bar widgets for active state
-        nav_items = [
-            ("home", "首页"),
-            ("api", "API 管理"),
-            ("context", "聊天上下文"),
-            ("stats", "用量统计"),
-            ("packages", "依赖包"),
-            ("device", "设备信息"),
-            ("subagent", "子代理"),
-            ("settings", "设置"),
+        self._nav_active_bar = {}
+        nav_groups = [
+            ("工作区", [
+                ("home", "首页", "home"),
+                ("api", "API 管理", "api"),
+                ("context", "聊天上下文", "context"),
+                ("stats", "用量统计", "stats"),
+            ]),
+            ("工具", [
+                ("packages", "依赖包", "packages"),
+                ("device", "设备信息", "device"),
+                ("subagent", "子代理", "subagent"),
+            ]),
+            ("系统", [
+                ("settings", "设置", "settings"),
+            ]),
         ]
 
-        for key, label in nav_items:
-            row = tk.Frame(nav_frame, bg=C["sidebar"], highlightthickness=0, bd=0, height=42)
-            row.pack(fill="x", pady=1)
-            row.pack_propagate(False)
+        for gi, (group_title, items) in enumerate(nav_groups):
+            tk.Label(
+                self.sidebar, text=group_title, font=font(10, bold=True),
+                fg=C["faint"], bg=C["sidebar"], anchor="w",
+                highlightthickness=0, bd=0,
+            ).pack(fill="x", padx=26, pady=((16 if gi else 2), 6))
 
-            # Accent bar — wider, more visible
-            bar = ctk.CTkFrame(row, width=4, fg_color="transparent", corner_radius=2)
-            bar.place(relx=0, rely=0.15, relheight=0.7)
-            self._nav_active_bar[key] = bar
+            for key, label, icon_name in items:
+                row = tk.Frame(self.sidebar, bg=C["sidebar"], height=40,
+                               highlightthickness=0, bd=0)
+                row.pack(fill="x", padx=10, pady=1)
+                row.pack_propagate(False)
 
-            btn = NavButton(
-                row,
-                text=label,
-                command=lambda k=key: self.show_tab(k),
-                bg=C["sidebar"],
-                hover_bg=C["sidebar_hover"],
-                active_bg=C["sidebar_hover"],
-                fg=C["muted"],
-                active_fg=C["accent"],
-                font=font(14),
-                height=42,
-            )
-            btn.pack(fill="both", expand=True, padx=(8, 0))
-            self.nav_buttons[key] = btn
+                bar = ctk.CTkFrame(row, width=3, fg_color="transparent", corner_radius=2)
+                bar.place(x=0, rely=0.5, anchor="w", relheight=0.58)
 
-        # ── Quick launch pi (terminal + directory) ──
-        # Deferred: CTkButton/CTkOptionMenu-based panel costs ~700ms (Canvas rounded-rect
-        # rendering). Build it after first paint so the window appears instantly.
-        self.after(300, self._build_sidebar_launch_panel)
+                btn = NavButton(
+                    row,
+                    text=label,
+                    icon=icon_name,
+                    command=lambda k=key: self.show_tab(k),
+                    bg=C["sidebar"],
+                    hover_bg=C["sidebar_hover"],
+                    active_bg=C["sidebar_hover"],
+                    fg=C["muted"],
+                    active_fg=C["accent"],
+                    font=font(13),
+                    height=40,
+                )
+                btn.pack(fill="both", expand=True, padx=(4, 0))
+                self._nav_active_bar[key] = bar
+                self.nav_buttons[key] = btn
 
-        # ── Bottom section ──
-        spacer = tk.Frame(self.sidebar, bg=C["sidebar"], highlightthickness=0, bd=0)
-        spacer.pack(fill="both", expand=True)
+        # Spacer pushes the launch panel to the bottom
+        tk.Frame(self.sidebar, bg=C["sidebar"], highlightthickness=0, bd=0).pack(
+            fill="both", expand=True
+        )
 
-        # Version label
+        # Launch panel host (filled after first paint)
+        self._sidebar_launch_host = tk.Frame(
+            self.sidebar, bg=C["sidebar"], highlightthickness=0, bd=0
+        )
+        self._sidebar_launch_host.pack(fill="x", padx=12, pady=(0, 6))
+        self.after(120, self._build_sidebar_launch_panel)
+
+        # Footer
+        foot = tk.Frame(self.sidebar, bg=C["sidebar"], highlightthickness=0, bd=0)
+        foot.pack(side="bottom", fill="x", padx=18, pady=(0, 12))
         tk.Label(
-            self.sidebar,
-            text="v1.0.0",
-            font=font(10),
-            fg=C["faint"],
-            bg=C["sidebar"],
-            anchor="center",
-            highlightthickness=0,
-            bd=0,
-        ).pack(side="bottom", pady=(0, 16))
+            foot, text="v1.1.0", font=font(10), fg=C["faint"], bg=C["sidebar"],
+            anchor="w", highlightthickness=0, bd=0,
+        ).pack(side="left")
+        tk.Label(
+            foot, text=f"Py {sys.version_info.major}.{sys.version_info.minor}",
+            font=font(10), fg=C["faint"], bg=C["sidebar"], anchor="e",
+            highlightthickness=0, bd=0,
+        ).pack(side="right")
 
-        # ── Main Content Area ──
+        # ── Content area ──
         self.content = ctk.CTkFrame(self, corner_radius=0, fg_color=C["bg"])
         self.content.grid(row=0, column=1, sticky="nsew")
         self.content.grid_columnconfigure(0, weight=1)
         self.content.grid_rowconfigure(1, weight=1)
 
-        # Top bar with theme switch
-        top_bar = ctk.CTkFrame(self.content, fg_color="transparent", height=48)
-        top_bar.grid(row=0, column=0, sticky="ew", padx=24, pady=(16, 0))
-        top_bar.grid_columnconfigure(1, weight=1)
+        top_bar = ctk.CTkFrame(self.content, fg_color="transparent", height=44)
+        top_bar.grid(row=0, column=0, sticky="ew", padx=PAGE_PAD, pady=(14, 0))
+        top_bar.grid_columnconfigure(0, weight=1)
 
-        # Theme toggle — right side, cleaner
-        theme_frame = ctk.CTkFrame(top_bar, fg_color="transparent")
-        theme_frame.grid(row=0, column=1, sticky="e")
+        self.page_crumb = ctk.CTkLabel(
+            top_bar, text="", font=ctk.CTkFont(size=12),
+            text_color=C["faint"], anchor="w",
+        )
+        self.page_crumb.grid(row=0, column=0, sticky="w")
+
+        tools = ctk.CTkFrame(top_bar, fg_color="transparent")
+        tools.grid(row=0, column=1, sticky="e")
 
         self.theme_switch = ctk.CTkSwitch(
-            theme_frame,
-            text="深色模式",
+            tools,
+            text="深色" if getattr(self, "_current_theme", "dark") == "dark" else "浅色",
+            width=44,
             font=ctk.CTkFont(size=12),
             text_color=C["muted"],
-            fg_color=C["line"],
+            fg_color=C["line2"],
             progress_color=C["accent"],
             button_color=C["text"],
             button_hover_color=C["accent_h"],
             command=self._toggle_theme,
         )
-        self.theme_switch.pack(fill="x")
-        self.theme_switch.select()  # Default to dark mode
+        self.theme_switch.pack(side="right")
+        if getattr(self, "_current_theme", "dark") == "dark":
+            self.theme_switch.select()
+        else:
+            self.theme_switch.deselect()
 
-        # Page host — with breathing room
+        # Page host
         self.page_host = ctk.CTkFrame(self.content, fg_color="transparent")
-        self.page_host.grid(row=1, column=0, sticky="nsew", padx=8, pady=8)
+        self.page_host.grid(row=1, column=0, sticky="nsew",
+                            padx=PAGE_PAD, pady=(10, 18))
         self.page_host.grid_columnconfigure(0, weight=1)
         self.page_host.grid_rowconfigure(0, weight=1)
-
-        # Bind Escape
-        self.bind("<Escape>", lambda e: self.destroy())
 
     def _toggle_theme(self):
         """Toggle between dark and light mode"""
@@ -445,8 +551,17 @@ class PiManagerApp(ctk.CTk):
             self._current_theme = "light"
             ctk.set_appearance_mode("light")
             self._update_theme_colors("light")
+        self._sync_theme_label()
         # Rebuild entire UI to apply new colors
         self._rebuild_ui()
+
+    def _sync_theme_label(self):
+        try:
+            self.theme_switch.configure(
+                text="深色" if self._current_theme == "dark" else "浅色"
+            )
+        except Exception:
+            pass
 
     def _update_theme_colors(self, mode: str):
         """Update color scheme based on mode"""
@@ -456,21 +571,56 @@ class PiManagerApp(ctk.CTk):
     def _rebuild_ui(self):
         """Rebuild entire UI with new theme colors"""
         for widget in self.winfo_children():
-            widget.destroy()
+            try:
+                widget.destroy()
+            except Exception:
+                pass
         self._pages = {}
-        # Clear stale table references (widgets were destroyed above)
-        for attr in ("provider_table", "session_table", "pkg_table", "session_count_lbl", "session_search", "_all_session_rows"):
+        self._current_page = None
+        self._blank_home = None
+        self._last_entry_focus = None
+        self._sidebar_launch_host = None
+        # Clear stale widget references (the widgets were destroyed above)
+        for attr in (
+            "provider_table", "session_table", "pkg_table", "session_count_lbl",
+            "session_search", "_all_session_rows", "sidebar_terminal",
+            "sidebar_cwd_lbl", "sidebar_launch_tip", "sidebar_wt_log",
+            "session_terminal", "context_expand_btn", "context_resume_btn",
+        ):
             if hasattr(self, attr):
-                delattr(self, attr)
+                try:
+                    delattr(self, attr)
+                except Exception:
+                    pass
         self._build_layout()
-        if self._current_theme == "light":
-            self.theme_switch.deselect()
+        try:
+            if self._current_theme == "light":
+                self.theme_switch.deselect()
+            else:
+                self.theme_switch.select()
+        except Exception:
+            pass
         self.show_tab(self.tab, force=True)
 
     def _reload(self):
         self._path_cache = discover_pi_paths()
         self.paths = self._path_cache
-        self.api = APIConfig(self.paths)
+        # Reuse the existing APIConfig when the file is unchanged: creating a
+        # second instance makes concurrent snapshots overwrite each other.
+        try:
+            same_file = (
+                getattr(self, "api", None) is not None
+                and getattr(self.api, "config_file", "") == self.paths.models_file
+            )
+        except Exception:
+            same_file = False
+        if same_file:
+            try:
+                self.api.reload()
+            except Exception:
+                self.api = APIConfig(self.paths)
+        else:
+            self.api = APIConfig(self.paths)
         try:
             self.api.ensure_compat_all()
         except Exception:
@@ -576,13 +726,49 @@ class PiManagerApp(ctk.CTk):
                             return
                         build_device_page(self, p)
                     except Exception:
-                        pass
+                        self._report_page_error("device", p)
                 self.after(10, _build_device)
         except Exception:
-            pass
+            # Never leave the user staring at a blank page: report + offer retry
+            self._report_page_error(key, page)
 
         self._pages[key] = page
         self._current_page = page
+
+    def _report_page_error(self, key: str, page=None):
+        """Surface a page build failure instead of silently swallowing it."""
+        import traceback
+
+        err = traceback.format_exc()
+        try:
+            print(f"[pages] build failed for {key}:\n{err}", file=sys.stderr)
+        except Exception:
+            pass
+        try:
+            if page is not None and page.winfo_exists():
+                box = ctk.CTkFrame(page, fg_color="transparent")
+                box.pack(expand=True)
+                ctk.CTkLabel(
+                    box, text="页面加载失败",
+                    font=ctk.CTkFont(size=16, weight="bold"),
+                    text_color=C["danger"],
+                ).pack()
+                last = err.strip().splitlines()[-1] if err.strip() else "未知错误"
+                ctk.CTkLabel(
+                    box, text=last,
+                    font=ctk.CTkFont(size=11), text_color=C["muted"],
+                    wraplength=520, justify="left",
+                ).pack(pady=(8, 0))
+                SoftButton(
+                    box, "重试", lambda k=key: self.show_tab(k, force=True),
+                    kind="primary", icon="refresh",
+                ).pack(pady=(14, 0))
+        except Exception:
+            pass
+        try:
+            self.toast(f"{self._TAB_LABELS.get(key, key)} 加载失败", "error")
+        except Exception:
+            pass
 
     def _refresh_tab_data(self, key: str):
         """Refresh data for a cached page without rebuilding the UI."""
@@ -595,6 +781,17 @@ class PiManagerApp(ctk.CTk):
             self._reload_packages()
 
 
+    _TAB_LABELS = {
+        "home": "首页",
+        "api": "API 管理",
+        "context": "聊天上下文",
+        "stats": "用量统计",
+        "packages": "依赖包",
+        "device": "设备信息",
+        "subagent": "子代理",
+        "settings": "设置",
+    }
+
     def _highlight_nav(self, key: str):
         for k, btn in self.nav_buttons.items():
             if k == key:
@@ -605,6 +802,13 @@ class PiManagerApp(ctk.CTk):
                 btn.set_active(False)
                 if k in self._nav_active_bar:
                     self._nav_active_bar[k].configure(fg_color="transparent")
+        try:
+            label = self._TAB_LABELS.get(key, key)
+            if getattr(self, "page_crumb", None) is not None:
+                self.page_crumb.configure(text=f"pi Manager  ›  {label}")
+        except Exception:
+            pass
+
     def toast(self, text: str, kind: str = "info"):
         Toast(self, text, kind=kind)
 
@@ -885,7 +1089,7 @@ class PiManagerApp(ctk.CTk):
         def _run():
             rows = _scan()
             try:
-                self.after(0, lambda r=rows: _done(r))
+                post_ui(lambda r=rows: _done(r))
             except Exception:
                 pass
 
@@ -1579,7 +1783,7 @@ class PiManagerApp(ctk.CTk):
             except Exception:
                 msgs = []
             try:
-                self.after(0, lambda m=msgs: _render(m))
+                post_ui(lambda m=msgs: _render(m))
             except Exception:
                 pass
 
@@ -1652,122 +1856,141 @@ class PiManagerApp(ctk.CTk):
             pass
 
     def _build_sidebar_launch_panel(self) -> None:
-        """Terminal picker + directory + Launch pi under the nav menu."""
-        ctk.CTkFrame(self.sidebar, fg_color=C["line"], height=1).pack(fill="x", padx=16, pady=(12, 10))
+        """Compact launch card: terminal + working directory + one-click start.
 
-        panel = tk.Frame(self.sidebar, bg=C["sidebar"], highlightthickness=0, bd=0)
-        panel.pack(fill="x", padx=14, pady=(0, 4))
+        The previous version stacked a wall of wrapped hint text inside a 248 px
+        sidebar, which produced an unreadable column of single characters. Only
+        the essentials stay visible; the install/repair output moves behind a
+        collapsible “高级” toggle.
+        """
+        host = getattr(self, "_sidebar_launch_host", None)
+        if host is None:
+            return
+        try:
+            if not host.winfo_exists():
+                return
+        except Exception:
+            return
+        for child in host.winfo_children():
+            try:
+                child.destroy()
+            except Exception:
+                pass
+
+        card = ctk.CTkFrame(
+            host, fg_color=C["bg_subtle"], corner_radius=RADIUS["md"],
+            border_width=1, border_color=C["line"],
+        )
+        card.pack(fill="x")
+
+        inner = ctk.CTkFrame(card, fg_color="transparent")
+        inner.pack(fill="x", padx=12, pady=12)
+
+        # ── header row ──
+        head = ctk.CTkFrame(inner, fg_color="transparent")
+        head.pack(fill="x")
 
         tk.Label(
-            panel,
-            text="快速启动",
-            font=font(11, bold=True),
-            fg=C["muted"],
-            bg=C["sidebar"],
-            anchor="w",
-            highlightthickness=0,
-            bd=0,
-        ).pack(fill="x", pady=(0, 6))
-
+            head, text=glyph("bolt"), font=icon_font(12), fg=C["accent"],
+            bg=C["bg_subtle"], highlightthickness=0, bd=0,
+        ).pack(side="left", padx=(0, 6))
         tk.Label(
-            panel,
-            text="选择终端与工作目录后，一键在该目录打开 pi。\n使用 Windows Terminal 体验最好。",
-            font=font(10),
-            fg=C["faint"],
-            bg=C["sidebar"],
-            anchor="w",
-            justify="left",
-            wraplength=180,
-            highlightthickness=0,
-            bd=0,
-        ).pack(fill="x", pady=(0, 8))
+            head, text="快速启动 pi", font=font(11, bold=True),
+            fg=C["text2"], bg=C["bg_subtle"], highlightthickness=0, bd=0,
+        ).pack(side="left")
 
-        tk.Label(
-            panel,
-            text="终端",
-            font=font(11),
-            fg=C["faint"],
-            bg=C["sidebar"],
-            anchor="w",
-            highlightthickness=0,
-            bd=0,
-        ).pack(fill="x", pady=(0, 4))
-        term_opts = self._get_terminal_options()
+        advanced_btn = SoftButton(
+            head, "高级", None, kind="ghost", compact=True, height=24, width=54,
+        )
+        advanced_btn.pack(side="right")
+
+        # ── terminal ──
         self.sidebar_terminal = SoftSelect(
-            panel,
-            options=term_opts,
+            inner,
+            options=self._get_terminal_options(),
             value=self._get_preferred_terminal(),
             on_change=self._on_terminal_pref_change,
-            width=180,
-            height=32,
-            font=ctk.CTkFont(size=12),
+            width=200,
+            height=30,
+            font=ctk.CTkFont(size=11),
         )
-        self.sidebar_terminal.pack(fill="x", pady=(0, 8))
+        self.sidebar_terminal.pack(fill="x", pady=(10, 6))
 
-        # Windows Terminal tip + one-click install (Windows only)
+        # ── working directory ──
+        cwd_row = ctk.CTkFrame(
+            inner, fg_color=C["card"], corner_radius=RADIUS["sm"], height=32,
+            border_width=1, border_color=C["line"],
+        )
+        cwd_row.pack(fill="x")
+        cwd_row.pack_propagate(False)
+
+        tk.Label(
+            cwd_row, text=glyph("folder"), font=icon_font(11), fg=C["muted"],
+            bg=C["card"], highlightthickness=0, bd=0,
+        ).pack(side="left", padx=(8, 5))
+        self.sidebar_cwd_lbl = tk.Label(
+            cwd_row, text="~", font=font(10), fg=C["text2"], bg=C["card"],
+            anchor="w", justify="left", highlightthickness=0, bd=0,
+        )
+        self.sidebar_cwd_lbl.pack(side="left", fill="x", expand=True)
+        arrow = tk.Label(
+            cwd_row, text=glyph("chevron_right"), font=icon_font(9), fg=C["faint"],
+            bg=C["card"], highlightthickness=0, bd=0, cursor="hand2",
+        )
+        arrow.pack(side="right", padx=(4, 8))
+        for widget in (cwd_row, self.sidebar_cwd_lbl, arrow):
+            widget.bind("<Button-1>", lambda _e: self._pick_launch_cwd())
+
+        SoftButton(
+            inner, "启动 pi", self._launch_pi_in_directory, kind="primary",
+            icon="play", height=34,
+        ).pack(fill="x", pady=(8, 0))
+
+        # ── advanced (collapsed by default) ──
+        adv = ctk.CTkFrame(inner, fg_color="transparent")
+
         try:
             from platform_util import is_windows, windows_terminal_installed
 
-            if is_windows() and not windows_terminal_installed():
-                tip = (
-                    "未检测到 Windows Terminal。\n"
-                    "推荐安装后使用，体验最好：\n"
-                    "可点下方「安装/配置」一键处理，\n"
-                    "或手动: winget install Microsoft.WindowsTerminal\n"
-                    "装好后重启本程序。"
-                )
+            if is_windows() and windows_terminal_installed():
+                tip = "已检测到 Windows Terminal，体验最佳。"
             elif is_windows():
-                tip = (
-                    "已检测到 Windows Terminal（体验最好）。\n"
-                    "若启动失败，点「安装/配置」修复，\n"
-                    "并确认「应用执行别名」中 wt.exe 已开启。"
-                )
+                tip = "未检测到 Windows Terminal，可点下方一键安装。"
             else:
-                tip = "将使用系统已安装的终端打开 pi。"
+                tip = "将使用系统终端打开 pi。"
         except Exception:
-            tip = "选择目录后点击下方按钮启动 pi。\n使用 Windows Terminal 体验最好。"
+            tip = "选择目录后点击「启动 pi」。"
 
         self.sidebar_launch_tip = tk.Label(
-            panel,
-            text=tip,
-            font=font(10),
-            fg=C["faint"],
-            bg=C["sidebar"],
-            anchor="w",
-            justify="left",
-            wraplength=180,
-            highlightthickness=0,
-            bd=0,
+            adv, text=tip, font=font(10), fg=C["faint"], bg=C["bg_subtle"],
+            anchor="w", justify="left", wraplength=190,
+            highlightthickness=0, bd=0,
         )
-        self.sidebar_launch_tip.pack(fill="x", pady=(0, 6))
 
         try:
             from platform_util import is_windows
 
             if is_windows():
+                self.sidebar_launch_tip.pack(fill="x", pady=(0, 6))
                 SoftButton(
-                    panel,
-                    text="安装/配置 Windows Terminal",
-                    command=self._install_configure_windows_terminal,
-                    kind="ghost",
-                    compact=True,
+                    adv, "安装 / 配置 Windows Terminal",
+                    self._install_configure_windows_terminal,
+                    kind="outline", compact=True, icon="download",
                 ).pack(fill="x", pady=(0, 6))
                 self.sidebar_wt_log = ctk.CTkTextbox(
-                    panel,
-                    height=110,
-                    font=ctk.CTkFont(family="Consolas", size=10),
-                    fg_color=C["bg_subtle"],
-                    text_color=C["text2"],
+                    adv,
+                    height=84,
+                    font=ctk.CTkFont(family="Consolas", size=9),
+                    fg_color=C["card"],
+                    text_color=C["muted"],
                     border_width=0,
+                    corner_radius=RADIUS["sm"],
                     wrap="word",
                 )
-                self.sidebar_wt_log.pack(fill="x", pady=(0, 8))
+                self.sidebar_wt_log.pack(fill="x")
                 try:
                     self.sidebar_wt_log.insert(
-                        "1.0",
-                        "安装/配置日志会显示在这里。\n"
-                        "不会自动打开微软商店。\n"
-                        "系统许可证损坏时需手动 winget 修复。\n",
+                        "1.0", "安装 / 配置日志会显示在这里。\n不会自动打开微软商店。\n"
                     )
                     self.sidebar_wt_log.configure(state="disabled")
                 except Exception:
@@ -1775,45 +1998,24 @@ class PiManagerApp(ctk.CTk):
         except Exception:
             pass
 
-        ctk.CTkLabel(
-            panel,
-            text="工作目录",
-            font=ctk.CTkFont(size=11),
-            text_color=C["faint"],
-            anchor="w",
-        ).pack(fill="x", pady=(0, 4))
+        state = {"open": False}
 
-        cwd_row = ctk.CTkFrame(panel, fg_color="transparent")
-        cwd_row.pack(fill="x", pady=(0, 10))
+        def toggle_advanced():
+            state["open"] = not state["open"]
+            if state["open"]:
+                adv.pack(fill="x", pady=(10, 0))
+                try:
+                    advanced_btn.configure(text="收起")
+                except Exception:
+                    pass
+            else:
+                adv.pack_forget()
+                try:
+                    advanced_btn.configure(text="高级")
+                except Exception:
+                    pass
 
-        self.sidebar_cwd_lbl = ctk.CTkLabel(
-            cwd_row,
-            text="~",
-            font=ctk.CTkFont(size=11),
-            text_color=C["text2"],
-            anchor="w",
-            fg_color=C["bg_subtle"],
-            corner_radius=6,
-            height=30,
-        )
-        self.sidebar_cwd_lbl.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        self.sidebar_cwd_lbl.bind("<Button-1>", lambda _e: self._pick_launch_cwd())
-
-        SoftButton(
-            cwd_row,
-            text="…",
-            command=self._pick_launch_cwd,
-            kind="ghost",
-            compact=True,
-            width=34,
-        ).pack(side="right")
-
-        SoftButton(
-            panel,
-            text="🚀  启动 pi",
-            command=self._launch_pi_in_directory,
-            kind="primary",
-        ).pack(fill="x")
+        advanced_btn._user_command = toggle_advanced
 
         self._update_launch_cwd_label()
 
@@ -1926,7 +2128,7 @@ class PiManagerApp(ctk.CTk):
             def progress(msg: str) -> None:
                 lines.append(str(msg))
                 try:
-                    self.after(0, lambda m=str(msg): self._wt_log_append(m))
+                    post_ui(lambda m=str(msg): self._wt_log_append(m))
                 except Exception:
                     pass
 
@@ -1979,7 +2181,7 @@ class PiManagerApp(ctk.CTk):
                     self._wt_log_append(f"界面刷新失败: {e}")
 
             try:
-                self.after(0, done)
+                post_ui(done)
             except Exception:
                 self._wt_install_busy = False
 
@@ -2176,7 +2378,7 @@ class PiManagerApp(ctk.CTk):
                         pass
 
             try:
-                self.after(0, done)
+                post_ui(done)
             except Exception:
                 self._launch_pi_busy = False
 
@@ -2226,7 +2428,7 @@ class PiManagerApp(ctk.CTk):
                 cmd = ""
                 err = str(e)
             try:
-                self.after(0, lambda c=cmd, e=err: _done(c, e))
+                post_ui(lambda c=cmd, e=err: _done(c, e))
             except Exception:
                 pass
 
@@ -2494,7 +2696,7 @@ class PiManagerApp(ctk.CTk):
                 ok = False
                 msg = str(e)
             try:
-                self.after(0, lambda o=ok, m=msg: _done(o, m))
+                post_ui(lambda o=ok, m=msg: _done(o, m))
             except Exception:
                 pass
 
@@ -2607,7 +2809,7 @@ class PiManagerApp(ctk.CTk):
                 except Exception:
                     pass
             try:
-                self.after(0, lambda c=count: _done(c))
+                post_ui(lambda c=count: _done(c))
             except Exception:
                 pass
 
@@ -2780,20 +2982,52 @@ class PiManagerApp(ctk.CTk):
     # ── Keyboard shortcuts ──
 
     def _setup_shortcuts(self):
-        # Cmd/Ctrl+N = new provider
-        self.bind("<" + ("Command" if sys.platform == "darwin" else "Control") + "-n>", lambda e: self._open_provider_dialog("new", ""))
-        # Cmd/Ctrl+F = focus search
-        self.bind("<" + ("Command" if sys.platform == "darwin" else "Control") + "-f>", self._focus_search)
-        # Cmd/Ctrl+B = backup
-        self.bind("<" + ("Command" if sys.platform == "darwin" else "Control") + "-b>", lambda e: self._backup_config())
-        # Escape = close dialogs
+        mod = "Command" if sys.platform == "darwin" else "Control"
+        self.bind(f"<{mod}-n>", lambda e: self._open_provider_dialog("new", ""))
+        self.bind(f"<{mod}-f>", self._focus_search)
+        self.bind(f"<{mod}-b>", lambda e: self._backup_config())
+        self.bind(f"<{mod}-r>", lambda e: self.show_tab(self.tab, force=True))
+        for i, key in enumerate(
+            ["home", "api", "context", "stats", "packages", "device", "subagent", "settings"],
+            start=1,
+        ):
+            self.bind(f"<{mod}-Key-{i}>", lambda e, k=key: self.show_tab(k))
+        self.bind("<Escape>", self._escape_pressed)
+        # Refresh the visible page when the window regains focus after外部改动
+        self.bind("<FocusIn>", self._on_window_focus, add="+")
 
-    def _focus_search(self, event=None):
-        if hasattr(self, "session_search"):
+    def _escape_pressed(self, _e=None):
+        """Escape closes the active modal first; it never quits the app."""
+        try:
+            grab = self.grab_current()
+        except Exception:
+            grab = None
+        if grab is not None:
             try:
-                self.session_search.focus_set()
+                grab.event_generate("<Escape>")
+                return "break"
             except Exception:
                 pass
+        return None
+
+    def _on_window_focus(self, event=None):
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        # Only cheap refreshes here — never rebuild a page on focus.
+        return None
+
+    def _focus_search(self, event=None):
+        for attr in ("session_search", "provider_search", "pkg_search"):
+            widget = getattr(self, attr, None)
+            if widget is None:
+                continue
+            try:
+                if widget.winfo_exists():
+                    widget.focus_set()
+                    return "break"
+            except Exception:
+                continue
+        return None
 
 
 def main():

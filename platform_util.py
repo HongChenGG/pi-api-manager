@@ -67,9 +67,20 @@ def open_path(path: str) -> None:
     path = os.path.abspath(os.path.expanduser(path))
     if is_windows():
         if os.path.isfile(path):
-            subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+            # explorer wants "/select,<path>" as ONE token, otherwise it opens
+            # the default folder instead of selecting the file.
+            quoted = '"' + os.path.normpath(path).replace('"', '') + '"'
+            try:
+                subprocess.Popen("explorer /select," + quoted, shell=False)
+            except OSError:
+                subprocess.Popen(["explorer", os.path.dirname(path) or path])
+        elif os.path.isdir(path):
+            try:
+                os.startfile(path)  # type: ignore[attr-defined]
+            except OSError:
+                subprocess.Popen(["explorer", os.path.normpath(path)])
         else:
-            os.startfile(path)  # type: ignore[attr-defined]
+            raise FileNotFoundError(f"路径不存在: {path}")
         return
     if is_macos():
         if os.path.isfile(path):
@@ -85,7 +96,11 @@ def open_folder(path: Optional[str] = None) -> None:
     path = path or os.path.expanduser("~")
     if os.path.isfile(path):
         path = os.path.dirname(path)
-    os.makedirs(path, exist_ok=True)
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        # already exists / permission quirks: let open_path report the real error
+        pass
     open_path(path)
 
 
@@ -98,8 +113,13 @@ def shell_quote(value: str) -> str:
     """Quote a path/arg for the current platform shell."""
     value = str(value)
     if is_windows():
-        # cmd.exe style double quotes
-        return '"' + value.replace('"', '""') + '"'
+        # cmd.exe style double quotes. Embedded quotes must be backslash-escaped
+        # (not doubled) and a trailing backslash must be doubled, otherwise
+        # CreateProcess reads the closing quote as escaped and eats the argument.
+        escaped = value.replace('"', '\\"')
+        if escaped.endswith("\\"):
+            escaped = escaped + "\\" * (len(escaped) - len(escaped.rstrip("\\")))
+        return '"' + escaped + '"'
     import shlex
 
     return shlex.quote(value)
@@ -117,25 +137,33 @@ def _run_capture(
     creationflags: int = 0,
     cwd: Optional[str] = None,
     shell: bool = False,
+    encoding: str = "utf-8",
 ) -> subprocess.CompletedProcess:
-    """subprocess.run with UTF-8 + replace — avoids Windows GBK UnicodeDecodeError.
+    """subprocess.run with an explicit codec + replace — no Windows GBK UnicodeDecodeError.
 
-    winget / PowerShell often emit UTF-8 or mixed bytes; default locale (gbk)
-    raises in the reader thread and can strand install/launch callbacks.
+    winget / PowerShell often emit UTF-8 or mixed bytes; the default locale (gbk)
+    raises in the reader thread and can strand install/launch callbacks. Console
+    tools that still emit ANSI (where.exe) must pass ``encoding="mbcs"``.
     """
     kwargs: dict = {
         "args": args,
         "capture_output": True,
         "text": True,
-        "encoding": "utf-8",
+        "encoding": encoding,
         "errors": "replace",
         "check": False,
         "timeout": timeout,
         "env": env if env is not None else os.environ.copy(),
         "shell": shell,
+        # A child that waits on stdin (winget / PS prompts) would hang forever
+        # in a GUI process without a console.
+        "stdin": subprocess.DEVNULL,
     }
     if cwd is not None:
         kwargs["cwd"] = cwd
+    if not creationflags and is_windows():
+        # avoid flashing a console window for every probe
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0
     if creationflags:
         kwargs["creationflags"] = creationflags
     return subprocess.run(**kwargs)
@@ -271,6 +299,8 @@ def _where_cmd(name: str) -> Optional[str]:
             [where_bin, name],
             timeout=3,
             env=os.environ.copy(),
+            # where.exe writes in the ANSI/OEM code page on Chinese Windows
+            encoding="mbcs",
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -619,8 +649,11 @@ try {{
     }
 
 
-
+def _find_winget() -> Optional[str]:
     """Locate winget.exe (PATH or common WindowsApps locations)."""
+    if not is_windows():
+        return None
+    _ensure_windowsapps_on_path()
     for name in ("winget", "winget.exe"):
         found = _which(name)
         if found:
@@ -634,10 +667,20 @@ try {{
             "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe",
             "winget.exe",
         ),
+        os.path.join(
+            os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+            "WindowsApps",
+            "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe",
+            "winget.exe",
+        ),
     ]
     for c in candidates:
         if _path_present(c):
             return c
+    # Last resort: where.exe (catches App Execution Alias reparse points)
+    found = _where_cmd("winget.exe") or _where_cmd("winget")
+    if found:
+        return found
     return None
 
 
@@ -985,23 +1028,24 @@ def _launch_portable_wt(wt_path: str, work_norm: str, cmd: str, cmd_exe: str) ->
         marker_path = os.path.join(tempfile.gettempdir(), f"pi_wtmark_{os.getpid()}.ok")
 
     try:
-        fd, bat_path = tempfile.mkstemp(prefix="pi_payload_", suffix=".bat")
-        os.close(fd)
-        with open(bat_path, "w", encoding="utf-8", newline="\r\n") as f:
-            f.write("@echo off\r\n")
-            f.write(f"echo ok> {shell_quote(marker_path)}\r\n")
-            f.write(f"cd /d {shell_quote(work_norm)}\r\n")
-            f.write(cmd + "\r\n")
-            f.write("if errorlevel 1 pause\r\n")
-    except OSError as e:
+        payload = (
+            f"echo ok> {shell_quote(marker_path)}\r\n"
+            f"cd /d {shell_quote(work_norm)}\r\n"
+            f"{cmd}\r\n"
+            "if errorlevel 1 pause"
+        )
+        # mbcs: cmd.exe reads .bat in the OEM/ANSI code page, so a UTF-8 file
+        # breaks non-ASCII working directories.
+        bat_path = _write_payload_bat(payload, prefix="pi_payload_")
+    except (OSError, UnicodeError) as e:
         _log(f"payload bat failed: {e}")
         return False
+    _log(f"payload={bat_path} marker={marker_path}")
 
     bat_q = shell_quote(bat_path)
     work_q = shell_quote(work_norm)
     cmd_q = shell_quote(cmd_exe)
     wt_q = shell_quote(wt_path)
-    _log(f"payload={bat_path} marker={marker_path}")
 
     # Portable WT uses the same CLI as the Store version
     wt_cmd = f"{wt_q} -d {work_q} -- {cmd_q} /d /c {bat_q}"
@@ -1010,7 +1054,7 @@ def _launch_portable_wt(wt_path: str, work_norm: str, cmd: str, cmd_exe: str) ->
     try:
         subprocess.Popen(
             wt_cmd,
-            shell=True,
+            shell=False,
             cwd=work_norm,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -1073,15 +1117,15 @@ def _try_start_windows_terminal(work_norm: str, cmd: str, cmd_exe: str) -> bool:
         marker_path = os.path.join(tempfile.gettempdir(), f"pi_wtmark_{os.getpid()}.ok")
 
     try:
-        fd, bat_path = tempfile.mkstemp(prefix="pi_payload_", suffix=".bat")
-        os.close(fd)
-        with open(bat_path, "w", encoding="utf-8", newline="\r\n") as f:
-            f.write("@echo off\r\n")
-            f.write(f"echo ok> {shell_quote(marker_path)}\r\n")
-            f.write(f"cd /d {shell_quote(work_norm)}\r\n")
-            f.write(cmd + "\r\n")
-            f.write("if errorlevel 1 pause\r\n")
-    except OSError as e:
+        payload = (
+            f"echo ok> {shell_quote(marker_path)}\r\n"
+            f"cd /d {shell_quote(work_norm)}\r\n"
+            f"{cmd}\r\n"
+            "if errorlevel 1 pause"
+        )
+        # mbcs keeps non-ASCII working directories working in cmd.exe
+        bat_path = _write_payload_bat(payload, prefix="pi_payload_")
+    except (OSError, UnicodeError) as e:
         _log(f"payload bat failed: {e}")
         return False
 
@@ -1106,12 +1150,12 @@ def _try_start_windows_terminal(work_norm: str, cmd: str, cmd_exe: str) -> bool:
         bootstrap_lines.append("if not errorlevel 1 exit /b 0")
     bootstrap_lines.append("exit /b 1")
     try:
-        fd, boot_path = tempfile.mkstemp(prefix="pi_wtboot_", suffix=".cmd")
-        os.close(fd)
-        with open(boot_path, "w", encoding="utf-8", newline="\r\n") as f:
-            f.write("\r\n".join(bootstrap_lines) + "\r\n")
+        # mbcs: cmd.exe reads .cmd in the ANSI/OEM code page
+        boot_path = _write_payload_bat(
+            "\r\n".join(bootstrap_lines), prefix="pi_wtboot_", suffix=".cmd"
+        )
         _log(f"boot={boot_path}")
-    except OSError as e:
+    except (OSError, UnicodeError) as e:
         _log(f"boot bat failed: {e}")
         return False
 
@@ -1186,7 +1230,10 @@ def _try_start_windows_terminal(work_norm: str, cmd: str, cmd_exe: str) -> bool:
         if rc > 32 and _marker_ok(4.0):
             return True
         _clear_marker()
-        params = f"-d {work_norm} -- {cmd_exe} /d /c {bat_path}"
+        params = (
+            f"-d {shell_quote(work_norm)} -- {shell_quote(cmd_exe)} "
+            f"/d /c {shell_quote(bat_path)}"
+        )
         rc = int(shell32.ShellExecuteW(None, "open", "wt.exe", params, work_norm, 1))
         _log(f"method3 wt ShellExecute rc={rc} params={params}")
         if rc > 32 and _marker_ok(4.0):
@@ -1367,7 +1414,6 @@ def _launch_macos(command: str, work: Optional[str], term: str) -> str:
     if term == "ghostty":
         # macOS CLI cannot launch the emulator directly; use open -na with -e.
         # Keep an interactive shell after the command so the window stays useful.
-        shell_cmd = f"zsh -lc {shlex.quote(script + '; exec zsh -i')}"
         ghostty_bin = (
             _which("ghostty")
             or "/Applications/Ghostty.app/Contents/MacOS/ghostty"
@@ -1466,6 +1512,7 @@ def _launch_macos(command: str, work: Optional[str], term: str) -> str:
     subprocess.Popen(
         ["osascript", "-e", apple]
     )
+    return "terminal"
 
 
 def _ps_single_quote(value: str) -> str:
@@ -1487,6 +1534,30 @@ def _windows_powershell_exe() -> str:
     return _which("powershell") or _which("powershell.exe") or "powershell.exe"
 
 
+def _write_payload_bat(payload: str, prefix: str = "pi_cmd_", suffix: str = ".bat") -> str:
+    """Write a finished cmd.exe command line to a temp .bat and return its path.
+
+    The payload comes from the UI and already contains cmd metacharacters
+    (``&&``, quoted paths). Writing it to a file keeps those characters out of
+    the wrapper command line, so an outer ``cmd /c`` cannot split the payload
+    at ``&&``. Encoded as mbcs so Chinese paths survive on Chinese Windows.
+    """
+    import tempfile
+
+    body = payload.replace("\r\n", "\n").replace("\r", "\n")
+    data = "@echo off\r\n" + body.replace("\n", "\r\n").rstrip("\r\n") + "\r\n"
+    fd, path = tempfile.mkstemp(prefix=prefix, suffix=suffix)
+    os.close(fd)
+    for enc in ("mbcs", "utf-8"):
+        try:
+            with open(path, "w", encoding=enc, errors="replace", newline="") as f:
+                f.write(data)
+            break
+        except (LookupError, UnicodeError, OSError):
+            continue
+    return path
+
+
 def _launch_windows(command: str, work: Optional[str], term: str) -> str:
     """Launch command in a new Windows console.
 
@@ -1505,27 +1576,31 @@ def _launch_windows(command: str, work: Optional[str], term: str) -> str:
         raise ValueError("command empty")
     cmd_exe = _windows_cmd_exe()
     cmd_q = shell_quote(cmd_exe)
-    work_q = shell_quote(work_norm)
-
-    def _popen_raw(cmdline: str, *, cwd: Optional[str] = None, new_console: bool = False):
-        kwargs: dict = {"cwd": cwd if cwd is not None else work_norm, "shell": False}
-        if new_console and create_new:
-            kwargs["creationflags"] = create_new
-        return subprocess.Popen(cmdline, **kwargs)
 
     def _start_cmd_window() -> None:
-        """Open a new cmd window (minimized) and run the raw cmd payload."""
-        # start /min keeps the window minimized until user clicks it
-        cmdline = f"{cmd_q} /d /c start \"pi\" /min {cmd_q} /d /k {cmd}"
+        """Open a new (minimized) cmd window running the payload .bat."""
+        bat_q = shell_quote(_write_payload_bat(cmd))
+        si = None
         try:
-            _popen_raw(cmdline, cwd=work_norm, new_console=False)
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
+            si.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+        except Exception:
+            si = None
+        kwargs: dict = {"cwd": work_norm, "shell": False}
+        if create_new:
+            kwargs["creationflags"] = create_new
+        if si is not None:
+            kwargs["startupinfo"] = si
+        try:
+            subprocess.Popen(f"{cmd_q} /d /k {bat_q}", **kwargs)
             return
         except OSError:
             pass
-        _popen_raw(
-            f"{cmd_q} /c start \"pi\" /min {cmd_q} /d /k {cmd}",
+        subprocess.Popen(
+            f'{cmd_q} /d /c start "pi" /min {cmd_q} /d /k {bat_q}',
             cwd=work_norm,
-            new_console=False,
+            shell=False,
         )
 
     if term == "windows_terminal":
@@ -1551,10 +1626,10 @@ def _launch_windows(command: str, work: Optional[str], term: str) -> str:
             shell_bin = _windows_powershell_exe()
             used_id = "powershell"
         try:
-            ps_cmd = cmd.replace("'", "''")
+            bat_q = _ps_single_quote(_write_payload_bat(cmd, prefix="pi_ps_"))
             ps = (
                 f"Set-Location -LiteralPath {_ps_single_quote(work_norm)}; "
-                f"& {_ps_single_quote(cmd_exe)} /d /k '{ps_cmd}'"
+                f"& {_ps_single_quote(cmd_exe)} /d /k {bat_q}"
             )
             kwargs: dict = {"cwd": work_norm}
             if create_new:

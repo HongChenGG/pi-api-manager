@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 from typing import Any, Dict, List, Optional
 
 from pi_paths import PiPaths, discover_pi_paths
@@ -17,29 +18,60 @@ class SettingsManager:
         self.paths = paths or discover_pi_paths()
         self.settings_file = self.paths.settings_file
         self.data: Dict[str, Any] = {}
+        self._load_failed = False
+        self._last_good: Dict[str, Any] = {}
         self.reload()
 
     def reload(self) -> None:
+        """Load settings.json; never replace a good snapshot with {} on failure."""
         self.data = {}
-        if os.path.isfile(self.settings_file):
+        if not os.path.isfile(self.settings_file):
+            self._load_failed = False
+            return
+        try:
+            with open(self.settings_file, "r", encoding="utf-8-sig") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                raise ValueError("settings.json 顶层不是对象")
+            self.data = raw
+            self._last_good = dict(raw)
+            self._load_failed = False
+        except Exception as exc:
+            self._load_failed = True
+            self.data = dict(self._last_good) if self._last_good else {}
             try:
-                with open(self.settings_file, "r", encoding="utf-8") as f:
-                    raw = json.load(f)
-                if isinstance(raw, dict):
-                    self.data = raw
-            except Exception:
-                self.data = {}
-
-    def save(self) -> None:
-        os.makedirs(os.path.dirname(self.settings_file), exist_ok=True)
-        if os.path.isfile(self.settings_file):
-            try:
-                shutil.copy2(self.settings_file, self.settings_file + ".bak")
+                print(f"[settings] settings.json 读取失败，已禁止写入: {exc!r}", file=sys.stderr)
             except Exception:
                 pass
-        with open(self.settings_file, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, ensure_ascii=False, indent=2)
-            f.write("\n")
+
+    def save(self) -> None:
+        """Atomically persist settings.json (tmp → fsync → replace)."""
+        if getattr(self, "_load_failed", False):
+            raise RuntimeError(
+                "settings.json 读取失败，已阻止写入以免覆盖原配置；"
+                "请先修复该文件（或删除它）后重试"
+            )
+        os.makedirs(os.path.dirname(self.settings_file) or ".", exist_ok=True)
+        tmp = self.settings_file + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(self.data, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            if os.path.isfile(self.settings_file):
+                try:
+                    shutil.copy2(self.settings_file, self.settings_file + ".bak")
+                except Exception:
+                    pass
+            os.replace(tmp, self.settings_file)
+            self._last_good = dict(self.data)
+        finally:
+            if os.path.isfile(tmp):
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
 
     def list_packages(self) -> List[Dict[str, Any]]:
         packages = self.data.get("packages") or []
@@ -277,10 +309,20 @@ class ContextManager:
         raw = self.settings.data.get("compaction") or {}
         if not isinstance(raw, dict):
             raw = {}
+
+        def _int(key: str, default: int) -> int:
+            v = raw.get(key)
+            if v is None or str(v).strip() == "":
+                return default
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                return default
+
         return {
             "enabled": bool(raw.get("enabled", True)),
-            "reserveTokens": int(raw.get("reserveTokens", 16384) or 16384),
-            "keepRecentTokens": int(raw.get("keepRecentTokens", 20000) or 20000),
+            "reserveTokens": min(1_000_000, max(1024, _int("reserveTokens", 16384))),
+            "keepRecentTokens": min(1_000_000, max(1024, _int("keepRecentTokens", 20000))),
         }
 
     def set_compaction(

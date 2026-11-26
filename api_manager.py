@@ -10,6 +10,7 @@ import platform
 import shutil
 import socket
 import ssl
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -96,6 +97,47 @@ def infer_context_window(model_id: str) -> int:
     return DEFAULT_CONTEXT_WINDOW
 
 
+# ──────────────────────────────────────────────
+#  Image / vision capability
+# ──────────────────────────────────────────────
+# pi expresses model capability inside ``compat``; a few gateways instead use
+# ``input: ["text","image"]`` or a ``vision`` flag. Support all three.
+IMAGE_MODEL_HINTS = (
+    "gpt-4o", "gpt-4.1", "gpt-5", "o3", "o4", "claude", "gemini",
+    "qwen-vl", "qwen2-vl", "qwen2.5-vl", "qwen3-vl", "glm-4v", "glm-4.1v",
+    "glm-4.5v", "vision", "llava", "internvl", "pixtral", "minicpm-v",
+    "doubao-vision", "step-1v", "ernie-4.5-turbo-vl", "grok-2-vision",
+    "grok-4", "kimi-latest", "moonshot-v1-vision", "deepseek-vl", "mimo-vl",
+    "hermes-vision", "internvl2", "phi-4-multimodal",
+)
+
+
+def model_supports_image(model: Any) -> bool:
+    """True when a models.json model entry declares image input support."""
+    if not isinstance(model, dict):
+        return False
+    compat = model.get("compat")
+    if isinstance(compat, dict):
+        for key in ("supportsImages", "supportsImage", "vision", "imageInput"):
+            if compat.get(key):
+                return True
+    for key in ("supportsImages", "supportsImage", "vision", "multimodal"):
+        if model.get(key):
+            return True
+    inp = model.get("input")
+    if isinstance(inp, list):
+        for item in inp:
+            if str(item).lower() in ("image", "images", "vision"):
+                return True
+    return False
+
+
+def guess_image_support(model_id: str) -> bool:
+    """Heuristic used when a remote /models payload says nothing about vision."""
+    mid = (model_id or "").lower()
+    return any(hint in mid for hint in IMAGE_MODEL_HINTS)
+
+
 def _parse_remote_context_window(m: Any) -> Optional[int]:
     """Extract a context-window value from a remote model object (best effort)."""
     if not isinstance(m, dict):
@@ -122,37 +164,73 @@ class APIConfig:
         self.paths = paths or discover_pi_paths()
         self.config_file = self.paths.models_file
         self.data: Dict[str, Any] = {"providers": {}}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._load_failed = False
+        self._last_good: Dict[str, Any] = {"providers": {}}
         self.reload()
 
     def reload(self) -> None:
+        """Load models.json.
+
+        A broken/unreadable file must never be silently replaced with an empty
+        config: the next save() would then wipe every provider the user has.
+        On failure we keep the last good snapshot and mark the config read-only
+        until it can be parsed again.
+        """
         self.data = {"providers": {}}
-        if os.path.isfile(self.config_file):
-            try:
-                with open(self.config_file, "r", encoding="utf-8") as f:
-                    raw = json.load(f)
-                if isinstance(raw, dict):
-                    providers = raw.get("providers", {})
-                    if not isinstance(providers, dict):
-                        providers = {}
-                    self.data = raw
-                    self.data["providers"] = providers
-            except Exception:
-                self.data = {"providers": {}}
-        else:
+        if not os.path.isfile(self.config_file):
             os.makedirs(os.path.dirname(self.config_file) or ".", exist_ok=True)
+            self._load_failed = False
+            return
+        try:
+            with open(self.config_file, "r", encoding="utf-8-sig") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                raise ValueError("models.json 顶层不是对象")
+            providers = raw.get("providers", {})
+            if not isinstance(providers, dict):
+                providers = {}
+            self.data = raw
+            self.data["providers"] = providers
+            self._last_good = deepcopy(self.data)
+            self._load_failed = False
+        except Exception as exc:
+            self._load_failed = True
+            self.data = deepcopy(self._last_good) if self._last_good else {"providers": {}}
+            try:
+                print(f"[api_manager] models.json 读取失败，已禁止写入: {exc!r}", file=sys.stderr)
+            except Exception:
+                pass
 
     def save(self) -> None:
+        """Atomically persist models.json (tmp → fsync → replace, .bak kept)."""
         with self._lock:
+            if getattr(self, "_load_failed", False):
+                raise RuntimeError(
+                    "models.json 读取失败，已阻止写入以免覆盖原配置；"
+                    "请先修复该文件（或删除它）后重试"
+                )
             os.makedirs(os.path.dirname(self.config_file) or ".", exist_ok=True)
-            if os.path.isfile(self.config_file):
-                try:
-                    shutil.copy2(self.config_file, self.config_file + ".bak")
-                except Exception:
-                    pass
-            with open(self.config_file, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, ensure_ascii=False, indent=2)
-                f.write("\n")
+            tmp = self.config_file + ".tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                    json.dump(self.data, f, ensure_ascii=False, indent=2)
+                    f.write("\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                if os.path.isfile(self.config_file):
+                    try:
+                        shutil.copy2(self.config_file, self.config_file + ".bak")
+                    except Exception:
+                        pass
+                os.replace(tmp, self.config_file)
+                self._last_good = deepcopy(self.data)
+            finally:
+                if os.path.isfile(tmp):
+                    try:
+                        os.remove(tmp)
+                    except Exception:
+                        pass
 
     @property
     def providers(self) -> Dict[str, Any]:
@@ -252,7 +330,9 @@ class APIConfig:
             out["input"] = deepcopy(m["input"])
         compat = m.get("compat")
         if isinstance(compat, dict) and compat:
-            out["compat"] = deepcopy(compat)
+            merged = dict(default_compat or {})
+            merged.update(compat)
+            out["compat"] = deepcopy(merged)
         elif default_compat:
             out["compat"] = deepcopy(default_compat)
         return out
@@ -394,24 +474,29 @@ class APIConfig:
                 mid = str(item.get("id") or "").strip()
                 ctx = item.get("contextWindow")
                 name = str(item.get("name") or mid).strip()
+                reasoning = bool(item.get("reasoning", True))
+                compat = item.get("compat") if isinstance(item.get("compat"), dict) else None
+                inp = item.get("input") if isinstance(item.get("input"), list) else None
             else:
                 mid = (item or "").strip()
                 ctx = None
                 name = mid
+                reasoning = True
+                compat = None
+                inp = None
             if not mid or mid in existing:
                 continue
-            models.append(
-                self._normalize_model(
-                    {
-                        "id": mid,
-                        "name": name,
-                        "contextWindow": ctx
-                            if ctx is not None else infer_context_window(mid),
-                        "reasoning": True,
-                    },
-                    default_compat=default_compat,
-                )
-            )
+            entry: Dict[str, Any] = {
+                "id": mid,
+                "name": name,
+                "contextWindow": ctx if ctx is not None else infer_context_window(mid),
+                "reasoning": reasoning,
+            }
+            if compat:
+                entry["compat"] = compat
+            if inp:
+                entry["input"] = inp
+            models.append(self._normalize_model(entry, default_compat=default_compat))
             existing.add(mid)
             added += 1
         if added:
@@ -483,6 +568,51 @@ class APIConfig:
                 self.save()
                 return
         raise ValueError(f"未找到模型: {model_id}")
+
+    def set_model_image_support(self, provider: str, model_id: str, enabled: bool) -> bool:
+        """Toggle image-input capability for one model; returns True when changed."""
+        provider = (provider or "").strip()
+        model_id = (model_id or "").strip()
+        if not provider or not model_id:
+            raise ValueError("提供商与模型 ID 不能为空")
+        if provider not in self.providers:
+            raise ValueError(f"未找到提供商: {provider}")
+        models = self._normalize_models(self.providers[provider].get("models"))
+        for m in models:
+            if m["id"] != model_id:
+                continue
+            before = model_supports_image(m)
+            compat = dict(m.get("compat") or {}) if isinstance(m.get("compat"), dict) else {}
+            if enabled:
+                compat["supportsImages"] = True
+            else:
+                for key in ("supportsImages", "supportsImage", "vision", "imageInput"):
+                    compat.pop(key, None)
+            if compat:
+                m["compat"] = compat
+            else:
+                m.pop("compat", None)
+            inp = m.get("input")
+            if isinstance(inp, list):
+                vals = [str(x) for x in inp]
+                lowered = [v.lower() for v in vals]
+                if enabled and "image" not in lowered:
+                    vals.append("image")
+                if not enabled:
+                    vals = [v for v in vals if v.lower() != "image"]
+                if vals:
+                    m["input"] = vals
+                else:
+                    m.pop("input", None)
+            elif enabled:
+                m["input"] = ["text", "image"]
+            if model_supports_image(m) == before and not enabled:
+                return False
+            self.providers[provider]["models"] = models
+            self.save()
+            return True
+        raise ValueError(f"未找到模型: {model_id}")
+
     def open_provider_site(self, provider: str) -> str:
         info = self.providers.get(provider, {})
         if not isinstance(info, dict):

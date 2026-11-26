@@ -13,6 +13,21 @@ from typing import Any, Dict, List, Optional, Tuple
 from pi_paths import PiPaths, discover_pi_paths
 
 
+def _day_key(ts: Any) -> str:
+    """Normalise an ISO timestamp (or epoch-ish string) to a YYYY-MM-DD key."""
+    s = str(ts or "").strip()
+    if len(s) >= 10 and s[4:5] == "-" and s[7:8] == "-":
+        return s[:10]
+    return ""
+
+
+def _safe_mtime(path: str) -> float:
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
 class StatsManager:
     """Aggregate per-model / per-provider / per-day stats from session jsonl."""
 
@@ -70,7 +85,7 @@ class StatsManager:
 
         files = self._iter_session_files()
         # newest first so a max_files cap keeps the most recent sessions
-        files.sort(key=lambda p: os.path.getmtime(p) if os.path.isfile(p) else 0, reverse=True)
+        files.sort(key=_safe_mtime, reverse=True)
         if max_files and max_files > 0:
             files = files[:max_files]
 
@@ -82,7 +97,10 @@ class StatsManager:
         recent: List[Dict[str, Any]] = []
 
         for fpath in files:
-            _cwd, _name, _provider, _model, reqs, tokens, errs, date_str = self._scan_one(fpath)
+            (
+                _cwd, _name, _provider, _model,
+                reqs, tokens, errs, date_str, daily_map,
+            ) = self._scan_one(fpath)
             if reqs == 0 and tokens == 0:
                 continue
 
@@ -91,7 +109,12 @@ class StatsManager:
             totals["errors"] += errs
             totals["sessions"] += 1
 
-            if date_str:
+            if daily_map:
+                for day, slot in daily_map.items():
+                    daily[day]["requests"] += slot[0]
+                    daily[day]["tokens"] += slot[1]
+                    daily[day]["errors"] += slot[2]
+            elif date_str:
                 d = date_str[:10]  # YYYY-MM-DD
                 daily[d]["requests"] += reqs
                 daily[d]["tokens"] += tokens
@@ -121,11 +144,11 @@ class StatsManager:
                 "date": date_str,
             })
 
-        # Sort
+        # Sort — by_day must be chronological (chart draws left→right)
         daily_sorted = sorted(
             [{"date": k, **v} for k, v in daily.items()],
-            key=lambda x: x["date"], reverse=True,
-        )[:60]
+            key=lambda x: x["date"],
+        )[-60:]
         prov_sorted = sorted(
             [{"provider": k, **v} for k, v in by_prov.items()],
             key=lambda x: x["requests"], reverse=True,
@@ -157,11 +180,14 @@ class StatsManager:
         requests = 0
         tokens = 0
         errors = 0
+        # date → [requests, tokens, errors] — per-message attribution so a
+        # session that spans several days is not dumped on its first day.
+        daily_map: Dict[str, list] = {}
 
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 for i, line in enumerate(f):
-                    if i > 6000:
+                    if i > 20000:
                         break
                     line = line.strip()
                     if not line:
@@ -183,6 +209,10 @@ class StatsManager:
                     elif t == "message":
                         m = obj.get("message") or {}
                         role = m.get("role")
+                        ts = obj.get("timestamp")
+                        day = _day_key(ts)
+                        if day:
+                            date_str = str(ts)  # last activity wins for the list view
                         if role == "assistant":
                             requests += 1
                             if m.get("provider"):
@@ -190,17 +220,28 @@ class StatsManager:
                             if m.get("model"):
                                 last_model = str(m.get("model"))
                             usage = m.get("usage") or {}
+                            msg_tokens = 0
                             if isinstance(usage, dict):
                                 try:
-                                    tokens += int(usage.get("totalTokens") or 0)
+                                    msg_tokens = int(usage.get("totalTokens") or 0)
                                 except (TypeError, ValueError):
-                                    pass
-                            if m.get("stopReason") == "error":
+                                    msg_tokens = 0
+                            tokens += msg_tokens
+                            is_error = m.get("stopReason") == "error"
+                            if is_error:
                                 errors += 1
+                            if day:
+                                slot = daily_map.setdefault(day, [0, 0, 0])
+                                slot[0] += 1
+                                slot[1] += msg_tokens
+                                slot[2] += 1 if is_error else 0
         except Exception:
             pass
 
-        return cwd, session_name, last_provider, last_model, requests, tokens, errors, date_str
+        return (
+            cwd, session_name, last_provider, last_model,
+            requests, tokens, errors, date_str, daily_map,
+        )
 
     def get_quick_stats(self) -> Dict[str, Any]:
         """Lightweight stats for the dashboard (cached ~3s by dir mtime)."""
